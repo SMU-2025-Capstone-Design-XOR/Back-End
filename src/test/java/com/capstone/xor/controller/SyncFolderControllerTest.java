@@ -4,6 +4,7 @@ import com.capstone.xor.dto.SyncFolderResponse;
 import com.capstone.xor.entity.SyncFolder;
 import com.capstone.xor.entity.User;
 import com.capstone.xor.security.JwtUtil;
+import com.capstone.xor.service.FileService;
 import com.capstone.xor.service.SyncFolderService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -13,7 +14,10 @@ import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -25,7 +29,7 @@ import java.util.List;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
-//import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.authentication;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @WebMvcTest(SyncFolderController.class) // SyncFolderController만 테스트
@@ -36,6 +40,9 @@ public class SyncFolderControllerTest {
 
     @MockitoBean
     private SyncFolderService syncFolderService; // 서비스 계층을 대체
+
+    @MockitoBean
+    private FileService fileService; // 컨트롤러가 의존하는 파일 서비스 대체
 
     @MockitoBean
     private JwtUtil jwtUtil; // jwtutil을 대체
@@ -51,6 +58,14 @@ public class SyncFolderControllerTest {
                     .authorizeHttpRequests(auth -> auth.anyRequest().permitAll()); // 모든 요청 허용
             return http.build();
         }
+    }
+
+    // JwtAuthenticationFilter가 만드는 것과 같은 모양의 인증 정보 (details = 사용자 id)
+    private static Authentication authOf(long userId) {
+        UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
+                "testuser", null, List.of(new SimpleGrantedAuthority("ROLE_USER")));
+        auth.setDetails(userId);
+        return auth;
     }
 
     // 싱크 폴더 추가 테스트
@@ -77,9 +92,9 @@ public class SyncFolderControllerTest {
 
         //then: post요청을 보내고 응답 검증
         mockMvc.perform(post("/users/1/sync-folders")
+                        .with(authentication(authOf(1L)))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
-                        //.with(SecurityMockMvcRequestPostProcessors.user("testuser").roles("USER"))) // 인증 추가
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.id").value(1))
                 .andExpect(jsonPath("$.folderPath").value("/home/user/sync-folder"));
@@ -115,6 +130,7 @@ public class SyncFolderControllerTest {
 
         //then: get 요청을 보내고 응답 검증
         mockMvc.perform(get("/users/1/sync-folders")
+                        .with(authentication(authOf(1L)))
                         .contentType(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].id").value(1))
@@ -131,9 +147,31 @@ public class SyncFolderControllerTest {
 
         //then: delete요청을 보내고 응답을 검증
         mockMvc.perform(delete("/users/1/sync-folders/10")
+                        .with(authentication(authOf(1L)))
                         .contentType(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(content().string("폴더가 성공적으로 삭제되었습니다."));
     }
-}
 
+    // 다른 사용자의 경로로 요청하면 전역 예외 처리기가 403을 돌려준다
+    @Test
+    void getFolders_WithOtherUsersPath_ShouldReturn403() throws Exception {
+        mockMvc.perform(get("/users/2/sync-folders")
+                        .with(authentication(authOf(1L))))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.status").value(403))
+                .andExpect(jsonPath("$.message").value("접근 권한이 없습니다."));
+    }
+
+    // 서비스가 던진 IllegalArgumentException은 400으로 나간다
+    @Test
+    void deleteSyncFolder_WhenServiceRejects_ShouldReturn400() throws Exception {
+        Mockito.doThrow(new IllegalArgumentException("존재하지 않는 폴더 입니다."))
+                .when(syncFolderService).deleteSyncFolder(1L, 999L);
+
+        mockMvc.perform(delete("/users/1/sync-folders/999")
+                        .with(authentication(authOf(1L))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("존재하지 않는 폴더 입니다."));
+    }
+}
