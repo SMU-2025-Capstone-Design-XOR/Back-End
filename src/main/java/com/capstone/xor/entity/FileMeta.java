@@ -8,22 +8,32 @@ import lombok.Setter;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "files")
+@Table(name = "files",
+        uniqueConstraints = @UniqueConstraint(
+                name = "uk_files_folder_path",
+                columnNames = {"sync_folder_id", "relative_path"}))
 @Getter
 @Setter
 @NoArgsConstructor
 public class FileMeta {
 
+    // relativePath 최대 길이 (utf8mb4 유니크 인덱스 한도 3072바이트 안쪽)
+    public static final int MAX_RELATIVE_PATH_LENGTH = 700;
+
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    // 사용자가 올린 파일명
+    // 파일명만. 더 이상 식별에 쓰지 않는다
     @Column(nullable = false)
     private String originalName;
 
-    // S3 저장 키(경로)
-    @Column(length = 512)
+    // 폴더 기준 경로 (파일명 포함, '/' 구분, NFC 정규화). 폴더 안에서 파일을 식별한다
+    @Column(name = "relative_path", nullable = false, length = MAX_RELATIVE_PATH_LENGTH)
+    private String relativePath;
+
+    // 최신 전체본(latest)의 S3 키
+    @Column(length = 2048)
     private String s3Key;
 
     // 파일 크기
@@ -39,6 +49,20 @@ public class FileMeta {
     // 현재 파일의 버전 (최초 1로 시작)
     @Column(nullable = false)
     private int currentVersion = 1;
+
+    // 삭제 표시(툼스톤). 행과 버전 기록은 남긴다
+    @Column(nullable = false)
+    private boolean deleted = false;
+
+    private LocalDateTime deletedAt;
+
+    // 이 파일이 마지막으로 바뀐 시점의 폴더 일련번호
+    @Column(nullable = false)
+    private long changeSeq = 0L;
+
+    // 마지막으로 바꾼 기기
+    @Column(length = 64)
+    private String lastDeviceId;
 
     // 업로드한 사용자
     @ManyToOne(fetch = FetchType.LAZY)

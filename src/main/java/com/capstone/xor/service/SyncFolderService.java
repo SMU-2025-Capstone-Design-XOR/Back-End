@@ -39,10 +39,22 @@ public class SyncFolderService {
 
         SyncFolder syncFolder = new SyncFolder();
         syncFolder.setUser(user);
+        syncFolder.setName(extractFolderName(folderPath));
         syncFolder.setFolderPath(folderPath);
         SyncFolder savedSyncFolder = syncFolderRepository.save(syncFolder);
 
         return new SyncFolderResponse(savedSyncFolder);
+    }
+
+    // 폴더 경로의 마지막 요소를 폴더 이름으로 쓴다 (예: C:\Users\me\보고서 → 보고서)
+    private String extractFolderName(String folderPath) {
+        if (folderPath == null) return null;
+        String normalized = folderPath.replace('\\', '/');
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        String name = normalized.substring(normalized.lastIndexOf('/') + 1);
+        return name.isEmpty() ? folderPath : name;
     }
 
     // 특정 유저의 모든 싱크 폴더 조회

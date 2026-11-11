@@ -14,7 +14,6 @@ public interface FileMetaRepository extends JpaRepository<FileMeta, Long> {
 
     // 특정 폴더의 모든 파일 조회
     List<FileMeta> findBySyncFolderId(Long syncFolderId);
-    boolean existsByOriginalNameAndSyncFolderId(String originalName, Long syncFolderId);
 
     // 특정 사용자와 폴더의 파일 조회
     List<FileMeta> findByUserIdAndSyncFolderId(Long userId, Long syncFolderId);
@@ -29,5 +28,6 @@ public interface FileMetaRepository extends JpaRepository<FileMeta, Long> {
     // 폴더 아이디로 그 폴더의 모든 파일 삭제
     void deleteAllBySyncFolderId(Long syncFolderId);
 
-    Optional<FileMeta> findByUserIdAndSyncFolderIdAndOriginalName(Long userId, Long syncFolderId, String originalName);
+    // 폴더 + 상대 경로(파일명 포함)로 파일 식별
+    Optional<FileMeta> findBySyncFolderIdAndRelativePath(Long syncFolderId, String relativePath);
 }

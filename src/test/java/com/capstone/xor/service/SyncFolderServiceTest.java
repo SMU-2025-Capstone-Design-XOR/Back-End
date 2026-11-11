@@ -42,6 +42,9 @@ class SyncFolderServiceTest {
     @Mock
     private AmazonS3 amazonS3;
 
+    @Mock
+    private FileService fileService;
+
     @InjectMocks
     private SyncFolderService syncFolderService;
 
@@ -78,6 +81,11 @@ class SyncFolderServiceTest {
         assertNotNull(savedSyncFolder);
         assertEquals("/home/user/sync-folder", savedSyncFolder.getFolderPath());
         assertEquals(mockUser.getId(), savedSyncFolder.getUserId());
+
+        // 폴더 경로의 마지막 요소가 name으로 저장된다
+        org.mockito.ArgumentCaptor<SyncFolder> captor = org.mockito.ArgumentCaptor.forClass(SyncFolder.class);
+        verify(syncFolderRepository).save(captor.capture());
+        assertEquals("sync-folder", captor.getValue().getName());
     }
 
     // 특정 유저의 모든 싱크 폴더 조회 테스트
@@ -128,12 +136,12 @@ class SyncFolderServiceTest {
         // 폴더 내 파일 목록 Mock
         FileMeta file1 = new FileMeta();
         file1.setId(101L);
-        file1.setS3Key("users/1/10/file1.txt");
+        file1.setS3Key("users/1/sync-folders/10/file1.txt/latest/file1.txt");
         file1.setOriginalName("file1.txt");
 
         FileMeta file2 = new FileMeta();
         file2.setId(102L);
-        file2.setS3Key("users/1/10/file2.txt");
+        file2.setS3Key("users/1/sync-folders/10/sub/file2.txt/latest/file2.txt");
         file2.setOriginalName("file2.txt");
 
         List<FileMeta> mockFiles = Arrays.asList(file1, file2);
@@ -147,9 +155,9 @@ class SyncFolderServiceTest {
 
         // Then: 각 단계가 올바르게 호출되었는지 검증
 
-        // 1. S3에서 각 파일 삭제 검증
-        verify(amazonS3).deleteObject(eq(TEST_BUCKET_NAME), eq("users/1/10/file1.txt"));
-        verify(amazonS3).deleteObject(eq(TEST_BUCKET_NAME), eq("users/1/10/file2.txt"));
+        // 1. S3에서 파일별 접두사(latest·versions 포함) 전체 삭제 검증
+        verify(fileService).deleteAllS3ObjectsWithPrefix("users/1/sync-folders/10/file1.txt/");
+        verify(fileService).deleteAllS3ObjectsWithPrefix("users/1/sync-folders/10/sub/file2.txt/");
 
         // 2. DB에서 파일 메타데이터 삭제 검증
         verify(fileMetaRepository).deleteAllBySyncFolderId(10L);
@@ -159,7 +167,7 @@ class SyncFolderServiceTest {
     }
 
     @Test
-    void deleteSyncFolder_WhenS3DeleteFails_ShouldContinueAndDeleteFromDB() {
+    void deleteSyncFolder_WhenS3DeleteFails_ShouldPropagateAndKeepDB() {
         // Given: Mock된 사용자, 폴더, 파일 데이터 설정
         User mockUser = new User();
         mockUser.setId(1L);
@@ -169,41 +177,23 @@ class SyncFolderServiceTest {
         mockSyncFolder.setUser(mockUser);
         mockSyncFolder.setFolderPath("/test/path");
 
-        // 폴더 내 파일 목록 Mock
         FileMeta file1 = new FileMeta();
         file1.setId(101L);
-        file1.setS3Key("users/1/10/file1.txt");
+        file1.setS3Key("users/1/sync-folders/10/file1.txt/latest/file1.txt");
         file1.setOriginalName("file1.txt");
 
-        FileMeta file2 = new FileMeta();
-        file2.setId(102L);
-        file2.setS3Key("users/1/10/file2.txt");
-        file2.setOriginalName("file2.txt");
-
-        List<FileMeta> mockFiles = Arrays.asList(file1, file2);
-
-        // Mock 설정
         when(syncFolderRepository.findById(10L)).thenReturn(Optional.of(mockSyncFolder));
-        when(fileMetaRepository.findBySyncFolderId(10L)).thenReturn(mockFiles);
+        when(fileMetaRepository.findBySyncFolderId(10L)).thenReturn(List.of(file1));
 
-        // S3 삭제 실패 시나리오 설정 (첫 번째 파일 삭제 시 예외 발생)
-        AmazonS3Exception s3Exception = new AmazonS3Exception("S3 삭제 실패");
-        doThrow(s3Exception).when(amazonS3).deleteObject(eq(TEST_BUCKET_NAME), eq("users/1/10/file1.txt"));
+        // S3 삭제 실패 시나리오
+        doThrow(new AmazonS3Exception("S3 삭제 실패"))
+                .when(fileService).deleteAllS3ObjectsWithPrefix("users/1/sync-folders/10/file1.txt/");
 
-        // When: 서비스 계층 호출
-        syncFolderService.deleteSyncFolder(1L, 10L);
+        // When & Then: 예외가 그대로 전파되고(트랜잭션 롤백), DB 삭제는 수행되지 않는다
+        assertThrows(AmazonS3Exception.class, () -> syncFolderService.deleteSyncFolder(1L, 10L));
 
-        // Then: 예외가 발생해도 계속 진행되어 DB 삭제가 수행되는지 검증
-
-        // 1. S3에서 각 파일 삭제 시도 검증
-        verify(amazonS3).deleteObject(eq(TEST_BUCKET_NAME), eq("users/1/10/file1.txt")); // 실패
-        verify(amazonS3).deleteObject(eq(TEST_BUCKET_NAME), eq("users/1/10/file2.txt")); // 성공
-
-        // 2. DB에서 파일 메타데이터 삭제 검증 (예외에도 불구하고 호출되어야 함)
-        verify(fileMetaRepository).deleteAllBySyncFolderId(10L);
-
-        // 3. 폴더 삭제 검증 (예외에도 불구하고 호출되어야 함)
-        verify(syncFolderRepository).delete(eq(mockSyncFolder));
+        verify(fileMetaRepository, never()).deleteAllBySyncFolderId(any());
+        verify(syncFolderRepository, never()).delete(any(SyncFolder.class));
     }
 
     @Test
@@ -220,7 +210,7 @@ class SyncFolderServiceTest {
         assertEquals("존재하지 않는 폴더 입니다.", exception.getMessage());
 
         // S3 삭제나 DB 삭제가 호출되지 않아야 함
-        verify(amazonS3, never()).deleteObject(any(), any());
+        verify(fileService, never()).deleteAllS3ObjectsWithPrefix(any());
         verify(fileMetaRepository, never()).deleteAllBySyncFolderId(any());
     }
 
@@ -245,7 +235,7 @@ class SyncFolderServiceTest {
         assertEquals("이 폴더는 해당 사용자의 싱크 폴더가 아닙니다.", exception.getMessage());
 
         // S3 삭제나 DB 삭제가 호출되지 않아야 함
-        verify(amazonS3, never()).deleteObject(any(), any());
+        verify(fileService, never()).deleteAllS3ObjectsWithPrefix(any());
         verify(fileMetaRepository, never()).deleteAllBySyncFolderId(any());
     }
 }

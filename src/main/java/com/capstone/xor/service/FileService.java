@@ -2,19 +2,21 @@ package com.capstone.xor.service;
 
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.model.*;
-import com.capstone.xor.dto.DiffResult;
+import com.capstone.xor.dto.FileChange;
 import com.capstone.xor.dto.FileMetaDTO;
 import com.capstone.xor.dto.SyncRequest;
 import com.capstone.xor.dto.SyncResult;
+import com.capstone.xor.dto.UploadResult;
+import com.capstone.xor.dto.UploadStatus;
 import com.capstone.xor.entity.*;
+import com.capstone.xor.exception.ConflictException;
 import com.capstone.xor.exception.ResourceNotFoundException;
 import com.capstone.xor.repository.FileMetaRepository;
+import com.capstone.xor.repository.FileVersionRepository;
 import com.capstone.xor.repository.SyncFolderRepository;
 import com.capstone.xor.repository.UserRepository;
-import com.capstone.xor.repository.VersionMetadataRepository;
 import com.capstone.xor.util.FileUtil;
 import lombok.RequiredArgsConstructor;
-import org.joda.time.IllegalInstantException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
@@ -25,9 +27,11 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.io.*;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.text.Normalizer;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -40,12 +44,16 @@ public class FileService {
     private final SyncFolderRepository syncFolderRepository;
     private final FileMetaRepository fileMetaRepository;
     private final UserRepository userRepository;
-    private final VersionMetadataRepository versionMetadataRepository;
+    private final FileVersionRepository fileVersionRepository;
     private final FileUtil fileUtil;
-    private final DiffService diffService;
+    private final VersionCodec versionCodec;
 
     @Value("${cloud.aws.s3.bucket}")
     private String bucketName;
+
+    // 스냅샷 주기 K (docs/design.md 2.4). 5단계에서 shouldForceSnapshot이 사용한다
+    @Value("${xor.snapshot.interval:5}")
+    private int snapshotInterval;
 
     /**
      * 사용자가 폴더에 접근 권한이 있는지 검증하는 메서드
@@ -64,209 +72,281 @@ public class FileService {
         }
     }
 
-    // 파일 업로드 메서드
-    @Transactional
-    public String uploadFile(Long userId, Long syncFolderId, MultipartFile file, String relativePath) {
-        validateFolderAccess(userId, syncFolderId);
-
-        String fileName = file.getOriginalFilename();
-        String extension = getExtension(fileName);
-        System.out.println("[업로드] 파일명: " + fileName + ", 확장자: " + extension);
-
-        // 파일별 S3 baseKey (파일명 기준 디렉터리)
-        String baseKey = (relativePath == null || relativePath.isEmpty())
-                ? String.format("users/%d/sync-folders/%d/%s", userId, syncFolderId, fileName)
-                : String.format("users/%d/sync-folders/%d/%s/%s", userId, syncFolderId, relativePath, fileName);
-
-        // 최신 파일 S3 key (항상 최신본, 사용자 확인용)
-        String latestKey = baseKey + "/latest/" + fileName;
-
-        // 최초 파일 S3 key (복원에 사용 될 최초 버전)
-        String snapshotKey = baseKey + "/.snapshot/" + fileName.replace("." + extension, "_v1." + extension);
-
-        // filemeta 조회
-        Optional<FileMeta> fileMetaOpt = fileMetaRepository.findByUserIdAndSyncFolderIdAndOriginalName(userId, syncFolderId, fileName);
-
-        FileMeta fileMeta;
-        Long fileId;
-
-        if (fileMetaOpt.isEmpty()) {
-            // 신규 파일 등록
-            fileMeta = new FileMeta();
-            fileMeta.setOriginalName(fileName);
-            fileMeta.setUser(userRepository.getReferenceById(userId));
-            fileMeta.setSyncFolder(syncFolderRepository.getReferenceById(syncFolderId));
-            fileMeta.setCurrentVersion(1);
-            fileMeta.setLastModified(LocalDateTime.now());
-            fileMeta.setLastSyncTime(LocalDateTime.now());
-            fileMeta.setSize(file.getSize());
-            fileMeta.setMimeType(file.getContentType());
-            try {
-                fileMeta.setHash(calculateFileHash(file.getInputStream()));
-            } catch (IOException e) {
-                throw new RuntimeException("파일 해시 계산 중 오류", e);
-            }
-            fileMetaRepository.save(fileMeta);
-            fileId = fileMeta.getId();
-
-            // 1. snapshot 저장 (최초 버전만)
-            try {
-                fileUtil.uploadToS3(snapshotKey, file);
-            } catch (IOException e) {
-                throw new RuntimeException("S3 snapshot 업로드 중 오류 발생", e);
-            }
-
-            // 2. 최신 파일 위치에도 저장
-            try {
-                fileUtil.uploadToS3(latestKey, file);
-            } catch (IOException e) {
-                throw new RuntimeException("최신 파일 업로드 중 오류 발생", e);
-            }
-
-            fileMeta.setS3Key(latestKey); // 최신 파일의 위치로 저장
-            fileMetaRepository.save(fileMeta);
-
-            VersionMetadata versionMeta = VersionMetadata.builder()
-                    .fileMeta(fileMeta)
-                    .versionNumber(1)
-                    .versionType(VersionType.SNAPSHOT)
-                    .s3Key(snapshotKey)
-                    .createdDate(LocalDateTime.now())
-                    .build();
-            versionMetadataRepository.save(versionMeta);
-
-            System.out.println("[업로드] 신규 FileMeta 생성, fileId: " + fileId);
-            System.out.println("[업로드] 최초 버전 등록 완료");
-            return latestKey;
-        } else {
-            // 업데이트
-            fileMeta = fileMetaOpt.get();
-            fileId = fileMeta.getId();
-
-            System.out.println("[업로드] 기존 FileMeta 조회, fileId: " + fileId + ", currentVersion: " + fileMeta.getCurrentVersion());
-            System.out.println("[업로드] S3 baseKey: " + baseKey);
-
-            int newVersion = fileMeta.getCurrentVersion() + 1;
-            String tmpKey = baseKey + "/tmp/v" + newVersion + "." + extension;
-            System.out.println("[업데이트] 임시 업로드 tmpKey: " + tmpKey);
-            try {
-                // 1. 새 파일을 임시로 업로드
-                fileUtil.uploadToS3(tmpKey, file);
-
-                // 2. 최신 파일(이전 버전)과 새 파일로 diff 계산
-                File prevFile = fileUtil.downloadFromS3(latestKey);
-                File newFile = fileUtil.downloadFromS3(tmpKey);
-
-                boolean isPrevOOXML = fileUtil.isOOXMLFile(prevFile) && fileUtil.isZipFile(prevFile);
-                boolean isNewOOXML  = fileUtil.isOOXMLFile(newFile)  && fileUtil.isZipFile(newFile);
-
-                File prevUnzipDir;
-                File newUnzipDir;
-
-                if (isPrevOOXML && isNewOOXML) {
-                    prevUnzipDir = fileUtil.unzipToTempDir(prevFile);
-                    newUnzipDir  = fileUtil.unzipToTempDir(newFile);
-                } else if (!isPrevOOXML && !isNewOOXML) {
-                    prevUnzipDir = fileUtil.singleFileToTempDir(prevFile, fileName);
-                    newUnzipDir  = fileUtil.singleFileToTempDir(newFile, fileName);
-                } else {
-                    fileUtil.deleteFromS3(tmpKey);
-                    throw new RuntimeException("이전 버전과 새 버전의 파일 유형이 달라 비교할 수 없습니다.");
-                }
-
-                List<DiffResult> diffs = diffService.diffAllFiles(prevUnzipDir, newUnzipDir);
-                if (diffs == null || diffs.isEmpty()) {
-                    fileUtil.deleteFromS3(tmpKey);
-                    throw new RuntimeException("diff 계산 결과가 없습니다. 기존 파일을 유지합니다.");
-                }
-
-                // 3. diff 파일 S3 저장, versionmetadata(diff) 생성
-                for (DiffResult diff : diffs) {
-                    String diffKey = baseKey + String.format("/.diffs/v%d/%s.diff", newVersion, diff.getRelativePath());
-                    fileUtil.uploadToS3(diffKey, diff.toInputStream(), diff.getSize(), diff.getMimeType());
-
-                    VersionMetadata versionMeta = VersionMetadata.builder()
-                            .fileMeta(fileMeta)
-                            .versionNumber(newVersion)
-                            .versionType(VersionType.DIFF)
-                            .s3Key(diffKey)
-                            .createdDate(LocalDateTime.now())
-                            .build();
-                    versionMetadataRepository.save(versionMeta);
-                }
-
-                // 4. diff 저장 성공 후 최신 파일 교체
-                fileUtil.copyInS3(tmpKey, latestKey); // S3 내에서 파일 복사(덮어쓰기)
-                fileUtil.deleteFromS3(tmpKey);
-
-                // 5. fileMeta 갱신
-                fileMeta.setCurrentVersion(newVersion);
-                fileMeta.setS3Key(latestKey); // 최신 파일의 위치로 갱신
-                fileMeta.setSize(file.getSize());
-                fileMeta.setMimeType(file.getContentType());
-                try {
-                    fileMeta.setHash(calculateFileHash(file.getInputStream()));
-                } catch (IOException e) {
-                    throw new RuntimeException("파일 해시 계산 중 오류", e);
-                }
-                fileMeta.setLastModified(LocalDateTime.now());
-                fileMeta.setLastSyncTime(LocalDateTime.now());
-                fileMetaRepository.save(fileMeta);
-
-                System.out.println("[업데이트] 파일 메타데이터/버전메타데이터 갱신 완료");
-                return latestKey;
-
-            } catch (IOException e) {
-                try { fileUtil.deleteFromS3(tmpKey); } catch (Exception ignore) {}
-                System.out.println("[업데이트][에러] S3 업로드/처리 중 오류: " + e.getMessage());
-                throw new RuntimeException("S3 업로드/처리 중 오류 발생", e);
-            }
+    /**
+     * 폴더 행에 쓰기 잠금을 걸고 소유자를 확인한다.
+     * 폴더 안의 변경은 이 잠금으로 한 번에 하나씩만 처리되고, changeSeq 순서와 커밋 순서가 같아진다.
+     */
+    private SyncFolder lockFolder(Long userId, Long syncFolderId) {
+        SyncFolder syncFolder = syncFolderRepository.findByIdForUpdate(syncFolderId)
+                .orElseThrow(() -> new ResourceNotFoundException("폴더를 찾을 수 없습니다: " + syncFolderId));
+        if (!syncFolder.getUser().getId().equals(userId)) {
+            throw new AccessDeniedException("해당 폴더에는 접근 권한이 없습니다: 사용자 ID" + userId);
         }
-    }
-
-    // 파일 확장자 추출 함수 예시
-    private String getExtension(String fileName) {
-        int dotIdx = fileName.lastIndexOf('.');
-        return (dotIdx != -1) ? fileName.substring(dotIdx + 1) : "";
+        return syncFolder;
     }
 
     /**
-     * 파일의 SHA-256 해시값을 계산하는 메서드
+     * 파일 업로드 (docs/design.md 2.3).
      *
-     * @param inputStream 파일 입력 스트림
-     * @return SHA-256 해시값
+     * 1. (폴더, relativePath)로 FileMeta를 찾는다.
+     * 2. 없으면 새로 만들고 v1을 SNAPSHOT으로 저장한다.
+     * 3. 있으면 해시를 비교해 같으면 UNCHANGED.
+     * 4. baseVersion이 왔고 서버 현재 버전과 다르면 409.
+     * 5~6. DIFF 번들을 만들고 자기 검증한다. 만들 수 없거나 검증에 실패하면 SNAPSHOT.
+     * 7. S3에 버전 객체를 쓰고 latest를 교체한 뒤 DB를 커밋한다.
+     *
+     * @param relativeDir  폴더 기준 디렉터리 부분 (파일명 제외, 루트면 빈 문자열)
+     * @param baseVersion  클라이언트가 수정의 바탕으로 삼은 서버 버전 (새 파일은 0, 생략하면 검사하지 않음)
+     * @param clientHash   클라이언트가 계산한 SHA-256 (선택, 전송 검증용)
+     * @param conflictWith 충돌을 거쳐 올리는 경우 맞부딪힌 버전 번호 (선택)
      */
-    private String calculateFileHash(InputStream inputStream) throws IOException {
+    @Transactional
+    public UploadResult uploadFile(Long userId, Long syncFolderId, MultipartFile file, String relativeDir,
+                                   Integer baseVersion, String clientHash, Integer conflictWith,
+                                   String deviceId, String deviceName) {
+        String fileName = normalizeFileName(file.getOriginalFilename());
+        String relativePath = buildRelativePath(relativeDir, fileName);
+
+        Path workDir = fileUtil.createWorkDir();
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] buffer = new byte[8192];
-            int read;
-
-            while ((read = inputStream.read(buffer)) > 0) {
-                digest.update(buffer, 0, read);
+            // 받은 파일을 요청 전용 임시 디렉터리에 내려놓고 해시를 구한다
+            Path newFile = workDir.resolve("new");
+            file.transferTo(newFile);
+            long started = System.currentTimeMillis();
+            long size = Files.size(newFile);
+            String hash = VersionCodec.sha256Hex(newFile);
+            if (clientHash != null && !clientHash.isBlank() && !clientHash.trim().equalsIgnoreCase(hash)) {
+                throw new IllegalArgumentException("전송된 파일의 해시가 요청의 hash와 다릅니다.");
             }
 
-            byte[] hash = digest.digest();
+            // 여기서부터 폴더 잠금 구간
+            SyncFolder folder = lockFolder(userId, syncFolderId);
+            Optional<FileMeta> existing = fileMetaRepository.findBySyncFolderIdAndRelativePath(syncFolderId, relativePath);
 
-            // 바이트 배열을 16진수 문자열로 변환
-            StringBuilder hexString = new StringBuilder();
-            for (byte b : hash) {
-                String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) {
-                    hexString.append('0');
+            FileMeta fileMeta;
+            int newVersion;
+            UploadStatus status;
+            Path bundle = null; // null이면 SNAPSHOT
+
+            if (existing.isEmpty()) {
+                // 서버에 없는 파일의 현재 버전은 0으로 본다
+                if (baseVersion != null && baseVersion != 0) {
+                    throw new ConflictException("서버에 없는 파일입니다. 새 파일로 다시 올려야 합니다: " + relativePath, null);
                 }
-                hexString.append(hex);
+                if (conflictWith != null) {
+                    throw new IllegalArgumentException("새 파일에는 conflictWith를 쓸 수 없습니다.");
+                }
+                fileMeta = new FileMeta();
+                fileMeta.setOriginalName(fileName);
+                fileMeta.setRelativePath(relativePath);
+                fileMeta.setUser(userRepository.getReferenceById(userId));
+                fileMeta.setSyncFolder(folder);
+                fileMeta.setS3Key(baseKey(userId, syncFolderId, relativePath) + "/latest/" + fileName);
+                newVersion = 1;
+                status = UploadStatus.CREATED;
+            } else {
+                fileMeta = existing.get();
+                int currentVersion = fileMeta.getCurrentVersion();
+
+                // 같은 내용이면 아무것도 저장하지 않는다 (삭제된 파일은 되살려야 하므로 제외)
+                if (!fileMeta.isDeleted() && hash.equals(fileMeta.getHash())) {
+                    return new UploadResult(fileMeta.getId(), fileMeta.getRelativePath(), currentVersion,
+                            fileMeta.getHash(), folder.getChangeSeq(), UploadStatus.UNCHANGED);
+                }
+
+                // 낙관적 동시성 검사: 클라이언트가 바탕으로 삼은 버전이 서버 현재 버전이어야 한다.
+                // 삭제된 파일은 "새 파일"(0)로 올려도 된다(수정이 삭제를 이긴다).
+                if (baseVersion != null) {
+                    boolean matches = baseVersion == currentVersion || (fileMeta.isDeleted() && baseVersion == 0);
+                    if (!matches) {
+                        throw new ConflictException("서버의 현재 버전(v" + currentVersion + ")이 baseVersion(v"
+                                + baseVersion + ")과 다릅니다: " + fileMeta.getRelativePath(), new FileChange(fileMeta));
+                    }
+                }
+                if (conflictWith != null && (conflictWith < 1 || conflictWith > currentVersion)) {
+                    throw new IllegalArgumentException("conflictWith가 존재하지 않는 버전입니다: " + conflictWith);
+                }
+
+                newVersion = currentVersion + 1;
+                status = UploadStatus.UPDATED;
+
+                // 저장 방식 결정: 스냅샷 규칙에 해당하지 않으면 DIFF 번들을 시도한다
+                if (!shouldForceSnapshot(fileMeta, newVersion)) {
+                    bundle = tryBuildVerifiedBundle(fileMeta, newFile, hash, size, workDir);
+                }
             }
 
-            return hexString.toString();
-        } catch (NoSuchAlgorithmException e) {
-            throw new RuntimeException("SHA-256 알고리즘을 찾을 수 없습니다.", e);
+            // OOXML이면 파트 단위 해시도 남긴다 (DIFF 버전의 복원 검증에 쓴다)
+            String contentHash = versionCodec.classify(newFile, fileName) == VersionCodec.ContentKind.OOXML
+                    ? versionCodec.contentHash(newFile) : null;
+
+            // S3: 버전 객체 → latest 교체. DB 커밋은 맨 마지막이다.
+            // 이 사이에 죽으면 latest가 DB보다 앞설 수 있는데, 다음 업로드가 latest의 해시를 확인해 SNAPSHOT으로 체인을 새로 시작한다.
+            String versionsPrefix = baseKey(userId, syncFolderId, fileMeta.getRelativePath()) + "/versions/v" + newVersion;
+            String latestKey = fileMeta.getS3Key();
+            String versionKey;
+            VersionType type;
+            long storedSize;
+            if (bundle != null) {
+                type = VersionType.DIFF;
+                versionKey = versionsPrefix + ".diff.zip";
+                storedSize = Files.size(bundle);
+                fileUtil.uploadToS3(versionKey, bundle, "application/zip");
+                fileUtil.uploadToS3(latestKey, newFile, file.getContentType());
+            } else {
+                type = VersionType.SNAPSHOT;
+                versionKey = versionsPrefix + ".full";
+                storedSize = size;
+                fileUtil.uploadToS3(versionKey, newFile, file.getContentType());
+                fileUtil.copyInS3(versionKey, latestKey);
+            }
+            long processMillis = System.currentTimeMillis() - started;
+
+            // DB: 폴더 일련번호를 올리고 파일·버전 기록을 갱신한다
+            LocalDateTime now = LocalDateTime.now();
+            folder.setChangeSeq(folder.getChangeSeq() + 1);
+            syncFolderRepository.save(folder);
+
+            fileMeta.setCurrentVersion(newVersion);
+            fileMeta.setHash(hash);
+            fileMeta.setSize(size);
+            fileMeta.setMimeType(file.getContentType());
+            fileMeta.setDeleted(false);
+            fileMeta.setDeletedAt(null);
+            fileMeta.setChangeSeq(folder.getChangeSeq());
+            fileMeta.setLastDeviceId(deviceId);
+            fileMeta.setLastModified(now);
+            fileMeta.setLastSyncTime(now);
+            fileMetaRepository.save(fileMeta);
+
+            fileVersionRepository.save(FileVersion.builder()
+                    .fileMeta(fileMeta)
+                    .versionNumber(newVersion)
+                    .type(type)
+                    .s3Key(versionKey)
+                    .hash(hash)
+                    .contentHash(contentHash)
+                    .originalSize(size)
+                    .storedSize(storedSize)
+                    .processMillis(processMillis)
+                    .deviceId(deviceId)
+                    .deviceName(deviceName)
+                    .createdAt(now)
+                    .conflictWith(conflictWith)
+                    .build());
+
+            System.out.printf("[업로드] %s v%d %s (원본 %d바이트, 저장 %d바이트, %dms)%n",
+                    fileMeta.getRelativePath(), newVersion, type, size, storedSize, processMillis);
+            return new UploadResult(fileMeta.getId(), fileMeta.getRelativePath(), newVersion, hash,
+                    folder.getChangeSeq(), status);
+        } catch (IOException e) {
+            throw new UncheckedIOException("업로드 처리 중 파일 오류: " + relativePath, e);
         } finally {
-            // 스트림을 닫지 않고 리셋( MultipartFile에서 다시 스트림을 열 수 있도록)
-            if (inputStream.markSupported()) {
-                inputStream.reset();
+            fileUtil.deleteWorkDir(workDir);
+        }
+    }
+
+    /**
+     * 스냅샷 규칙 (docs/design.md 2.4). 참이면 이번 버전을 DIFF 없이 전체본으로 저장한다.
+     *
+     * TODO(5단계 BE 스냅샷): 아래 두 규칙을 여기에 구현한다.
+     *   1. 마지막 스냅샷 이후 DIFF가 K-1개 쌓였다 (K = snapshotInterval)
+     *   2. 마지막 스냅샷 이후 DIFF의 storedSize 합 + 이번 번들 크기 >= 이번 원본 크기
+     *      (번들 크기가 필요하므로 tryBuildVerifiedBundle의 "이득 없음" 검사 자리에서 함께 본다)
+     * 지금은 삭제된 파일을 되살리는 경우만 강제한다.
+     */
+    private boolean shouldForceSnapshot(FileMeta fileMeta, int newVersion) {
+        return fileMeta.isDeleted();
+    }
+
+    /**
+     * 이전 본(latest)과 새 본으로 DIFF 번들을 만들고 자기 검증까지 마친 번들 경로를 돌려준다.
+     * 다음 중 하나라도 해당하면 null(= SNAPSHOT으로 저장):
+     * latest가 없거나 DB의 해시와 다름, diff 대상이 아님(바이너리·유형 불일치),
+     * 번들을 이전 본에 적용한 결과가 새 본과 다름, 번들이 원본보다 작지 않음.
+     */
+    private Path tryBuildVerifiedBundle(FileMeta fileMeta, Path newFile, String newHash, long newSize, Path workDir) {
+        String fileName = fileMeta.getOriginalName();
+        try {
+            Path prevFile = workDir.resolve("prev");
+            if (!fileUtil.downloadFromS3(fileMeta.getS3Key(), prevFile)) {
+                System.out.println("[업로드] latest가 없어 SNAPSHOT으로 저장: " + fileMeta.getRelativePath());
+                return null;
+            }
+            if (!VersionCodec.sha256Hex(prevFile).equals(fileMeta.getHash())) {
+                // 이전 업로드가 S3 쓰기와 DB 커밋 사이에 실패한 흔적. 체인을 새로 시작한다
+                System.out.println("[업로드] latest의 해시가 DB와 달라 SNAPSHOT으로 저장: " + fileMeta.getRelativePath());
+                return null;
+            }
+
+            Path bundle = workDir.resolve("bundle.zip");
+            VersionCodec.Manifest manifest = versionCodec.buildBundle(prevFile, newFile, fileName,
+                    fileMeta.getCurrentVersion(), bundle);
+            if (manifest == null) {
+                return null; // diff 대상이 아님
+            }
+
+            // 자기 검증: 번들을 이전 본에 적용해 새 본과 같은지 확인한다
+            Path verified = workDir.resolve("verify");
+            versionCodec.applyBundle(prevFile, bundle, verified);
+            boolean same = VersionCodec.KIND_OOXML.equals(manifest.kind())
+                    ? versionCodec.contentHash(verified).equals(versionCodec.contentHash(newFile))
+                    : VersionCodec.sha256Hex(verified).equals(newHash);
+            if (!same) {
+                System.out.println("[업로드] 번들 자기 검증 실패, SNAPSHOT으로 저장: " + fileMeta.getRelativePath());
+                return null;
+            }
+
+            // diff는 최적화일 뿐이다. 전체본보다 작지 않으면 쓰지 않는다
+            if (Files.size(bundle) >= newSize) {
+                return null;
+            }
+            return bundle;
+        } catch (VersionCodec.CodecException | IOException e) {
+            System.out.println("[업로드] 번들 생성·검증 중 오류, SNAPSHOT으로 저장: " + fileMeta.getRelativePath()
+                    + " (" + e.getMessage() + ")");
+            return null;
+        }
+    }
+
+    // 파일 1개가 차지하는 S3 "디렉터리" 키
+    private String baseKey(Long userId, Long syncFolderId, String relativePath) {
+        return String.format("users/%d/sync-folders/%d/%s", userId, syncFolderId, relativePath);
+    }
+
+    // 파일명만 남기고(경로가 섞여 오면 마지막 요소) NFC로 정규화한다
+    private String normalizeFileName(String originalFilename) {
+        if (originalFilename == null) {
+            throw new IllegalArgumentException("파일명이 없습니다.");
+        }
+        String name = originalFilename.replace('\\', '/');
+        name = name.substring(name.lastIndexOf('/') + 1);
+        name = Normalizer.normalize(name, Normalizer.Form.NFC);
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) {
+            throw new IllegalArgumentException("잘못된 파일명입니다.");
+        }
+        return name;
+    }
+
+    // 디렉터리 부분 + 파일명 → 폴더 기준 경로 ('/' 구분, NFC)
+    private String buildRelativePath(String relativeDir, String fileName) {
+        String dir = relativeDir == null ? "" : relativeDir.replace('\\', '/');
+        dir = Normalizer.normalize(dir, Normalizer.Form.NFC);
+        if (dir.endsWith("/")) {
+            dir = dir.substring(0, dir.length() - 1);
+        }
+        if (!dir.isEmpty()) {
+            for (String segment : dir.split("/", -1)) {
+                if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
+                    throw new IllegalArgumentException("잘못된 경로 형식입니다.");
+                }
             }
         }
+        String relativePath = dir.isEmpty() ? fileName : dir + "/" + fileName;
+        if (relativePath.length() > FileMeta.MAX_RELATIVE_PATH_LENGTH) {
+            throw new IllegalArgumentException("경로가 너무 깁니다. (최대 " + FileMeta.MAX_RELATIVE_PATH_LENGTH + "자)");
+        }
+        return relativePath;
     }
 
     @Transactional(readOnly = true)
@@ -328,10 +408,6 @@ public class FileService {
         Map<String, FileMeta> serverFileMap = serverFiles.stream()
                 .collect(Collectors.toMap(this::extractRelativePath, file -> file));
 
-        // 삭제 요청 처리
-        if (request.getDeletedFileIds() != null && !request.getDeletedFileIds().isEmpty()) {
-            processDeletedFiles(request.getDeletedFileIds());
-        }
 
         // 업로드 대상 파일 식별 ( 클라이언트에는 있지만 서버에 없거나, 해시가 다른 파일)
         List<String> filesToUpload = new ArrayList<>();
@@ -365,7 +441,7 @@ public class FileService {
         List<String> filesToDownload = new ArrayList<>();
         for (FileMeta serverFile : serverFiles) {
             String serverRelativePath = extractRelativePath(serverFile);
-            if (!clientFileMap.containsKey(serverRelativePath) && (request.getDeletedFileIds() == null || !request.getDeletedFileIds().contains(serverFile.getId()))) {
+            if (!clientFileMap.containsKey(serverRelativePath)) {
                 filesToDownload.add(serverRelativePath);
             }
         }
@@ -399,31 +475,6 @@ public class FileService {
         return s3Key.startsWith(prefix)
                 ? s3Key.substring(prefix.length())
                 : "";
-    }
-
-    /**
-     * 삭제 요청된 파일들을 처리하는 메서드
-     *
-     * @param deletedFileIds 삭제할 파일 ID 목록
-     */
-    private void processDeletedFiles(List<Long> deletedFileIds) {
-        for (Long fileId : deletedFileIds) {
-            FileMeta file = fileMetaRepository.findById(fileId)
-                    .orElseThrow(() -> new ResourceNotFoundException("파일을 찾을 수 없습니다: " + fileId));
-
-            String s3Key = file.getS3Key();
-            int latestIdx = s3Key.indexOf("/latest/");
-            if (latestIdx == -1) {
-                System.err.println("S3 키 형식이 잘못되었습니다: " + s3Key);
-                continue;
-            }
-            String basePrefix = s3Key.substring(0, latestIdx);
-
-            deleteAllS3ObjectsWithPrefix(basePrefix + "/");
-
-            // DB에서 메타데이터 삭제
-            fileMetaRepository.delete(file);
-        }
     }
 
     /**

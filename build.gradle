@@ -43,6 +43,8 @@ dependencies {
 	testImplementation 'org.springframework.security:spring-security-test'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 	testImplementation 'org.mockito:mockito-core'
+	// 엔티티 매핑·리포지토리 쿼리를 RDS 없이 검증하기 위한 메모리 DB (테스트 전용)
+	testRuntimeOnly 'com.h2database:h2'
 
 	implementation 'com.amazonaws:aws-java-sdk-s3:1.12.524'
 

@@ -1,6 +1,7 @@
 package com.capstone.xor.controller;
 
 import com.capstone.xor.dto.FileMetaDTO;
+import com.capstone.xor.dto.UploadResult;
 import com.capstone.xor.service.FileService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
@@ -25,17 +26,27 @@ public class FileController {
     private final FileService fileService;
 
     // 파일 업로드 엔드포인트
+    // 응답: { fileId, relativePath, version, hash, changeSeq, status: CREATED|UPDATED|UNCHANGED }
+    // baseVersion이 서버 현재 버전과 다르면 409 { current: FileChange }
     @PostMapping("/users/{userId}/sync-folders/{folderId}/upload")
-    public ResponseEntity<Map<String, String>> uploadFile(
+    public ResponseEntity<UploadResult> uploadFile(
             @PathVariable Long userId,
             @PathVariable Long folderId,
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "relativePath", required = false, defaultValue = "") String relativePath,
+            @RequestParam(value = "baseVersion", required = false) Integer baseVersion,
+            @RequestParam(value = "hash", required = false) String hash,
+            @RequestParam(value = "conflictWith", required = false) Integer conflictWith,
+            @RequestHeader(value = "X-Device-Id", required = false) String deviceId,
+            @RequestHeader(value = "X-Device-Name", required = false) String deviceName,
             Authentication authentication) {
 
         // 유효한 경로인지 검증
         if (relativePath.contains("..") || relativePath.contains("//") || relativePath.startsWith("/") || relativePath.startsWith("\\")) {
             throw new IllegalArgumentException("잘못된 경로 형식입니다.");
+        }
+        if (baseVersion != null && baseVersion < 0) {
+            throw new IllegalArgumentException("baseVersion은 0 이상이어야 합니다.");
         }
 
         // jwt에서 추출한 userid와 url의 userid비교로 접근 권한 검증
@@ -45,14 +56,15 @@ public class FileController {
         }
 
         // 파일 업로드 처리
-        String filePath = fileService.uploadFile(userId, folderId, file, relativePath);
+        UploadResult result = fileService.uploadFile(userId, folderId, file, relativePath,
+                baseVersion, hash, conflictWith, truncate(deviceId, 64), truncate(deviceName, 255));
 
-        // 성공 응답 반환
-        Map<String, String> response = new HashMap<>();
-        response.put("filePath", filePath);
-        response.put("message", "파일 업로드 성공");
+        return ResponseEntity.ok(result);
+    }
 
-        return ResponseEntity.ok(response);
+    private String truncate(String value, int maxLength) {
+        if (value == null || value.isBlank()) return null;
+        return value.length() > maxLength ? value.substring(0, maxLength) : value;
     }
 
     // 파일 다운로드 엔드포인트
