@@ -1,0 +1,32 @@
+# 로컬 개발용 MySQL (운영 RDS와 같은 8.4 계열).
+# 여기의 계정·비밀번호는 로컬 전용 개발 값이다. 운영 환경에는 쓰지 않는다.
+#
+#   docker compose up -d        # 시작
+#   docker compose down         # 중지 (데이터 유지)
+#   docker compose down -v      # 중지 + 데이터 삭제
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: xor-mysql
+    environment:
+      MYSQL_DATABASE: xor_db
+      MYSQL_USER: xor_local
+      MYSQL_PASSWORD: xor_local_dev
+      MYSQL_ROOT_PASSWORD: xor_local_root
+      TZ: Asia/Seoul
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    ports:
+      # 이 PC에서만 접속할 수 있게 루프백에만 연다
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - xor-mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  xor-mysql-data:
