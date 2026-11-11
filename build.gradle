@@ -49,6 +49,11 @@ dependencies {
 	implementation 'commons-io:commons-io:2.11.0'
 }
 
+// 소스에 한글 주석·문자열이 있으므로 OS 기본 인코딩(Windows의 MS949)에 의존하지 않게 UTF-8로 고정한다
+tasks.withType(JavaCompile).configureEach {
+	options.encoding = 'UTF-8'
+}
+
 tasks.named('test') {
 	useJUnitPlatform()
 }
