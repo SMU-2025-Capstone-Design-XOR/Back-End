@@ -8,7 +8,8 @@ import lombok.Setter;
 public class FileMetaDTO {
     private Long fileId; // 파일 id
     private String originalName; // 파일명
-    private String relativePath; // 동기화 폴더 내 파일 위치
+    private String relativePath; // 폴더 기준 실제 경로 (파일명 포함, '/' 구분)
+    private int version; // 현재 버전 번호
     private Long size; // 파일크기
     private String hash; // 파일 내용 해시(SHA-256)
     private String mimeType; // 파일 타입

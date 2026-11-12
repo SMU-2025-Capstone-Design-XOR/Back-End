@@ -1,9 +1,6 @@
 package com.capstone.xor.controller;
 
 import com.capstone.xor.dto.SyncFolderResponse;
-import com.capstone.xor.dto.SyncRequest;
-import com.capstone.xor.dto.SyncResult;
-import com.capstone.xor.service.FileService;
 import com.capstone.xor.service.SyncFolderService;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
@@ -21,7 +18,6 @@ import java.util.List;
 public class SyncFolderController {
 
     private final SyncFolderService syncFolderService;
-    private final FileService fileService;
 
     @PostMapping // 싱크 폴더 추가
     public ResponseEntity<SyncFolderResponse> saveSyncFolder(@PathVariable Long userId, @RequestBody SyncFolderRequest request, Authentication authentication) {
@@ -56,30 +52,6 @@ public class SyncFolderController {
 
         syncFolderService.deleteSyncFolder(userId, folderId);
         return ResponseEntity.ok("폴더가 성공적으로 삭제되었습니다.");
-    }
-
-    /**
-     * 폴더 동기화 엔드포인트
-     * @param userId 사용자 ID
-     * @param folderId 폴더 ID
-     * @param request 동기화 요청 데이터
-     * @param authentication 인증 정보
-     * @return 동기화 결과
-     */
-    @PostMapping("/{folderId}/sync")
-    public ResponseEntity<SyncResult> syncFolder(
-            @PathVariable Long userId,
-            @PathVariable Long folderId,
-            @RequestBody SyncRequest request,
-            Authentication authentication)
-    {
-        // jwt 등 인증 처리
-        Long authenticatedUserId = (Long) authentication.getDetails();
-        if (!userId.equals(authenticatedUserId)) {
-            throw new AccessDeniedException("접근 권한이 없습니다.");
-        }
-        SyncResult result = fileService.syncFiles(userId, folderId, request);
-        return ResponseEntity.ok(result);
     }
 
     @Setter

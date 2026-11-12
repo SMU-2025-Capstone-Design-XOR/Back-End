@@ -1,6 +1,9 @@
 package com.capstone.xor.service;
 
 import com.amazonaws.services.s3.AmazonS3;
+import com.amazonaws.services.s3.model.AmazonS3Exception;
+import com.amazonaws.services.s3.model.ObjectMetadata;
+import com.amazonaws.services.s3.model.S3Object;
 import com.capstone.xor.dto.UploadResult;
 import com.capstone.xor.entity.FileMeta;
 import com.capstone.xor.entity.FileVersion;
@@ -21,6 +24,7 @@ import org.mockito.quality.Strictness;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -95,6 +99,26 @@ abstract class InMemoryStorageTestBase {
 
         when(fileMetaRepository.findBySyncFolderIdAndRelativePath(anyLong(), anyString())).thenAnswer(inv ->
                 files.stream().filter(f -> f.getRelativePath().equals(inv.getArgument(1))).findFirst());
+        when(fileMetaRepository.findBySyncFolderIdAndDeletedFalseOrderByRelativePathAsc(anyLong()))
+                .thenAnswer(inv -> files.stream()
+                        .filter(f -> !f.isDeleted())
+                        .sorted(Comparator.comparing(FileMeta::getRelativePath))
+                        .toList());
+        // 최신본 다운로드는 AmazonS3.getObject를 직접 쓴다 (테스트에서는 버킷 이름이 null)
+        when(amazonS3.getObject(any(), anyString())).thenAnswer(inv -> {
+            byte[] content = s3.get((String) inv.getArgument(1));
+            if (content == null) {
+                AmazonS3Exception notFound = new AmazonS3Exception("객체가 없습니다");
+                notFound.setStatusCode(404);
+                throw notFound;
+            }
+            ObjectMetadata metadata = new ObjectMetadata();
+            metadata.setContentLength(content.length);
+            S3Object object = new S3Object();
+            object.setObjectMetadata(metadata);
+            object.setObjectContent(new ByteArrayInputStream(content));
+            return object;
+        });
         when(fileMetaRepository.findById(anyLong())).thenAnswer(inv ->
                 files.stream().filter(f -> f.getId().equals(inv.getArgument(0))).findFirst());
         when(fileMetaRepository.save(any(FileMeta.class))).thenAnswer(inv -> {

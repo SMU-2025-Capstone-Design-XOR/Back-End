@@ -4,7 +4,6 @@ import com.capstone.xor.dto.SyncFolderResponse;
 import com.capstone.xor.entity.SyncFolder;
 import com.capstone.xor.entity.User;
 import com.capstone.xor.security.JwtUtil;
-import com.capstone.xor.service.FileService;
 import com.capstone.xor.service.SyncFolderService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -40,9 +39,6 @@ public class SyncFolderControllerTest {
 
     @MockitoBean
     private SyncFolderService syncFolderService; // 서비스 계층을 대체
-
-    @MockitoBean
-    private FileService fileService; // 컨트롤러가 의존하는 파일 서비스 대체
 
     @MockitoBean
     private JwtUtil jwtUtil; // jwtutil을 대체

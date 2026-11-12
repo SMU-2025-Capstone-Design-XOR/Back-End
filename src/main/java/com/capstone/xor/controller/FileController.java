@@ -4,6 +4,7 @@ import com.capstone.xor.dto.ChangesResponse;
 import com.capstone.xor.dto.FileMetaDTO;
 import com.capstone.xor.dto.UploadResult;
 import com.capstone.xor.service.FileService;
+import com.capstone.xor.util.FileUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
@@ -14,9 +15,6 @@ import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.net.URLDecoder;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -85,7 +83,8 @@ public class FileController {
         return ResponseEntity.ok(fileService.getChanges(userId, folderId, since));
     }
 
-    // 파일 다운로드 엔드포인트
+    // 최신본 다운로드. path는 폴더 기준 실제 상대 경로(파일명 포함)이고 URL 인코딩은 한 번만 한다
+    // 응답 헤더: X-File-Version(현재 버전 번호), X-File-Hash(SHA-256), Content-Disposition(원래 파일명)
     @GetMapping("/users/{userId}/sync-folders/{folderId}/files/download")
     public ResponseEntity<Resource> downloadFile(
             @PathVariable("userId") Long userId,
@@ -93,31 +92,22 @@ public class FileController {
             @RequestParam("path") String relativePath,
             Authentication authentication) {
 
-        System.out.println("Raw relativePath: " + relativePath);
-        System.out.println("downloadFile called: " + relativePath);
-
         // jwt에서 추출한 userid와 url의 userid를 비교
         Long authenticatedUserId = (Long) authentication.getDetails();
         if (!userId.equals(authenticatedUserId)) {
             throw new AccessDeniedException("접근 권한이 없습니다.");
         }
 
-        // url 디코딩
-        String decodedRelativePath = URLDecoder.decode(relativePath, StandardCharsets.UTF_8);
+        // 쿼리 파라미터는 스프링이 이미 디코딩했다. 여기서 한 번 더 디코딩하면 이름의 '+'·'%'가 깨진다
+        FileService.LatestFile latest = fileService.downloadLatest(userId, folderId, relativePath);
 
-        System.out.println("Decoded relativePath: " + decodedRelativePath);
-        // 경로 생성과 검증을 함께 처리하는 메서드 호출
-        Resource resource = fileService.downloadFileWithValidation(userId, folderId, decodedRelativePath);
-
-        // RFC 5987 규약에 따른 한글 파일명 인코딩 처리
-        String encodedFilename = encodeFilename(decodedRelativePath);
-
-        System.out.println("encodedFilename(한글 파일명 인코딩 처리): " + encodedFilename);
-        // Content-Disposition 헤더 설정
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .header(HttpHeaders.CONTENT_DISPOSITION, encodedFilename)
-                .body(resource);
+                .contentLength(latest.contentLength())
+                .header(HttpHeaders.CONTENT_DISPOSITION, FileUtil.attachmentDisposition(latest.fileName()))
+                .header("X-File-Version", String.valueOf(latest.version()))
+                .header("X-File-Hash", latest.hash())
+                .body(latest.resource());
     }
 
     // 특정 사용자와 폴더의 파일 목록 조회
@@ -159,7 +149,7 @@ public class FileController {
      *
      * @param userId         사용자 ID
      * @param folderId       폴더 ID
-     * @param relativePath   파일의 상대경로 + 파일명 (폴더/서브폴더/파일명)
+     * @param relativePath   폴더 기준 실제 상대 경로 (폴더/서브폴더/파일명). URL 인코딩은 한 번만 한다
      * @param authentication 인증 정보
      * @return 파일 메타데이터
      */
@@ -169,9 +159,6 @@ public class FileController {
             @PathVariable Long folderId,
             @RequestParam("path") String relativePath,
             Authentication authentication) {
-
-        // URL 디코딩
-        relativePath = URLDecoder.decode(relativePath, StandardCharsets.UTF_8);
 
         // jwt 인증 검증
         Long authenticatedUserId = (Long) authentication.getDetails();
@@ -221,17 +208,5 @@ public class FileController {
         response.put("message", "파일이 삭제되었습니다.");
 
         return ResponseEntity.ok(response);
-    }
-
-    // RFC 5987 규약에 따른 파일명 인코딩 메서드 추가
-    private String encodeFilename(String filename) {
-        // url 인코딩 처리
-        String encodedFilename = URLEncoder.encode(filename, StandardCharsets.UTF_8)
-                .replace("+", "%20"); // 공백 처리
-
-        // RFC 5987 형식으로 반환
-        // 1. 일반 ASCII 형식
-        // 2. UTF-8 인코딩 형식
-        return String.format("attachment; filename=\"%s\";filename*=UTF-8''%s", encodedFilename, encodedFilename);
     }
 }

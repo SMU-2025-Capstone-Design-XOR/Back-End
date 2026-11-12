@@ -12,18 +12,16 @@ import java.util.Optional;
 @Repository
 public interface FileMetaRepository extends JpaRepository<FileMeta, Long> {
 
-    // 특정 폴더의 모든 파일 조회
+    // 특정 폴더의 모든 파일 조회 (삭제 표시된 파일 포함)
     List<FileMeta> findBySyncFolderId(Long syncFolderId);
 
-    // 특정 사용자와 폴더의 파일 조회
-    List<FileMeta> findByUserIdAndSyncFolderId(Long userId, Long syncFolderId);
+    // 폴더의 파일 목록: 삭제되지 않은 파일만, 경로순
+    List<FileMeta> findBySyncFolderIdAndDeletedFalseOrderByRelativePathAsc(Long syncFolderId);
 
-    // 파일명으로 검색
-    @Query("SELECT f FROM FileMeta f WHERE f.user.id = :userId AND f.s3Key LIKE %:keyword%")
-    List<FileMeta> findByUserIdAndS3KeyContaining(@Param("userId") Long userId, @Param("keyword") String keyword);
-
-    // 사용자 id, 폴더 id, 상대경로로 메타데이터 조회
-    Optional<FileMeta> findByUserIdAndSyncFolderIdAndS3Key(Long userId, Long syncFolderId, String S3Key);
+    // 경로(파일명 포함)에 키워드가 들어간 파일 검색. 삭제된 파일은 제외한다
+    @Query("SELECT f FROM FileMeta f WHERE f.user.id = :userId AND f.deleted = false "
+            + "AND f.relativePath LIKE CONCAT('%', :keyword, '%') ORDER BY f.relativePath")
+    List<FileMeta> searchByRelativePath(@Param("userId") Long userId, @Param("keyword") String keyword);
 
     // 폴더 아이디로 그 폴더의 모든 파일 삭제
     void deleteAllBySyncFolderId(Long syncFolderId);

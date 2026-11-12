@@ -5,8 +5,6 @@ import com.amazonaws.services.s3.model.*;
 import com.capstone.xor.dto.ChangesResponse;
 import com.capstone.xor.dto.FileChange;
 import com.capstone.xor.dto.FileMetaDTO;
-import com.capstone.xor.dto.SyncRequest;
-import com.capstone.xor.dto.SyncResult;
 import com.capstone.xor.dto.UploadResult;
 import com.capstone.xor.dto.UploadStatus;
 import com.capstone.xor.entity.*;
@@ -408,132 +406,52 @@ public class FileService {
         return relativePath;
     }
 
-    @Transactional(readOnly = true)
-    public Resource downloadFileWithValidation(Long userId, Long syncFolderId, String relativePath) {
-        // 폴더 접근 권한 검증
-        validateFolderAccess(userId, syncFolderId);
-        // 타임스탬프 포맷 지정
-        String now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS"));
-        // relativePath 값 로그로 출력
-        System.out.println("[" + now + "] downloadFileWithValidation - relativePath: " + relativePath);
-
-        // S3 키 생성(디코딩 된 파일명 사용)
-        String s3Key = String.format("users/%d/sync-folders/%d/%s", userId, syncFolderId, relativePath);
-
-        System.out.println("[" + now + "] downloadFileWithValidation - s3Key: " + s3Key);
-
-        // 내부용 다운로드 메서드 호출
-        return downloadFile(s3Key);
+    /**
+     * 조회·다운로드 요청의 path(폴더 기준 실제 상대 경로, 파일명 포함)를 저장 형식으로 맞춘다: '/' 구분, NFC.
+     */
+    private String normalizeLookupPath(String path) {
+        String normalized = path == null ? "" : Normalizer.normalize(path.replace('\\', '/'), Normalizer.Form.NFC);
+        if (normalized.isEmpty() || normalized.startsWith("/") || normalized.endsWith("/")) {
+            throw new IllegalArgumentException("잘못된 경로 형식입니다.");
+        }
+        return normalized;
     }
 
-    // 내부용 파일 다운로드 메서드
-    private Resource downloadFile(String s3Key) {
-        try {
-            // S3에서 파일 가져오기
-            S3Object s3Object = amazonS3.getObject(bucketName, s3Key);
-            S3ObjectInputStream stream = s3Object.getObjectContent();
+    // 경로 → FileMeta. 없거나 삭제된 파일은 404 (삭제된 파일의 옛 버전은 fileId로 복원한다)
+    private FileMeta findLiveFile(Long syncFolderId, String path) {
+        String relativePath = normalizeLookupPath(path);
+        return fileMetaRepository.findBySyncFolderIdAndRelativePath(syncFolderId, relativePath)
+                .filter(fileMeta -> !fileMeta.isDeleted())
+                .orElseThrow(() -> new ResourceNotFoundException("파일을 찾을 수 없습니다: " + relativePath));
+    }
 
-            // InputStreamResource로 변환하여 반환
-            return new InputStreamResource(stream);
-        } catch (AmazonS3Exception e) {
-            if(e.getStatusCode() == 404) {
-                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "파일을 찾을 수 없습니다: " + s3Key, e);
-            }
-            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "파일 다운로드 실패" + s3Key, e);
-        }
+    // 최신본 다운로드 결과. version·hash는 응답 헤더(X-File-Version, X-File-Hash)로 나간다
+    public record LatestFile(String fileName, int version, String hash, long contentLength, Resource resource) {
     }
 
     /**
-     * 폴더 동기화 메서드 - 클라이언트 파일과 서버 파일을 비교하여 동기화 결과 반환
-     *
-     * @param userId   사용자 ID
-     * @param folderId 폴더 ID
-     * @param request  동기화 요청 데이터
-     * @return 동기화 결과
+     * 최신본 다운로드: 실제 상대 경로 → FileMeta → latest 객체.
+     * 저장 구조(S3 키)는 클라이언트에 드러내지 않는다.
+     * 메타데이터를 읽은 뒤 본문을 보내는 사이에 새 버전이 올라오면 본문이 헤더의 해시와 다를 수 있다.
+     * 클라이언트는 받은 내용의 SHA-256을 X-File-Hash와 비교하고, 다르면 다시 받는다.
      */
-    @Transactional
-    public SyncResult syncFiles(Long userId, Long folderId, SyncRequest request) {
-        // 폴더 접근 권한 검증
-        validateFolderAccess(userId, folderId);
-
-        // 서버에 저장된 파일 목록 조회
-        List<FileMeta> serverFiles = fileMetaRepository.findBySyncFolderId(folderId);
-
-        // 클라이언트 파일 이름 -> 메타데이터 맵 생성
-        Map<String, FileMetaDTO> clientFileMap = request.getClientFiles().stream()
-                .collect(Collectors.toMap(FileMetaDTO::getRelativePath, file -> file));
-
-        // 서버 파일 이름 -> 메타데이터 맵 생성
-        Map<String, FileMeta> serverFileMap = serverFiles.stream()
-                .collect(Collectors.toMap(this::extractRelativePath, file -> file));
-
-
-        // 업로드 대상 파일 식별 ( 클라이언트에는 있지만 서버에 없거나, 해시가 다른 파일)
-        List<String> filesToUpload = new ArrayList<>();
-        for (FileMetaDTO clientFile : request.getClientFiles()) {
-            FileMeta serverFile = serverFileMap.get(clientFile.getRelativePath());
-            if (serverFile == null) {
-                // 서버에 없는 새 파일은 업로드 대상
-                filesToUpload.add(clientFile.getRelativePath());
-            } else if (!Objects.equals(clientFile.getHash(), serverFile.getHash())) {
-                // 해시가 다른 파일(내용이 변경됨)은 업로드 대상
-
-                // 클라이언트의 lastModified 시간 파싱
-                LocalDateTime clientLastModified = LocalDateTime.parse(
-                        clientFile.getLastModified(),
-                        DateTimeFormatter.ISO_DATE_TIME);
-
-                // 클라이언트의 lastModified가 서버보다 최신이면 업로드 대상에 추가
-                if (clientLastModified.isAfter(serverFile.getLastModified())) {
-
-                    serverFile.setHash(clientFile.getHash()); // hash 갱신
-                    serverFile.setSize(clientFile.getSize()); // file size 갱신
-                    serverFile.setLastModified(clientLastModified); // lastModified 갱신
-                    serverFile.setLastSyncTime(LocalDateTime.now()); // 동기화 시간 갱신
-                    fileMetaRepository.save(serverFile); // DB에 반영(자동으로 해주지만 명확성을 위해 작성)
-                    filesToUpload.add(clientFile.getRelativePath());
-                }
+    @Transactional(readOnly = true)
+    public LatestFile downloadLatest(Long userId, Long syncFolderId, String path) {
+        validateFolderAccess(userId, syncFolderId);
+        FileMeta fileMeta = findLiveFile(syncFolderId, path);
+        try {
+            S3Object s3Object = amazonS3.getObject(bucketName, fileMeta.getS3Key());
+            // 길이는 DB의 size가 아니라 실제로 보낼 객체의 길이를 쓴다
+            return new LatestFile(fileMeta.getOriginalName(), fileMeta.getCurrentVersion(), fileMeta.getHash(),
+                    s3Object.getObjectMetadata().getContentLength(),
+                    new InputStreamResource(s3Object.getObjectContent()));
+        } catch (AmazonS3Exception e) {
+            if (e.getStatusCode() == 404) {
+                throw new ResourceNotFoundException("저장소에 파일 본문이 없습니다: " + fileMeta.getRelativePath(), e);
             }
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "파일 다운로드 실패: " + fileMeta.getRelativePath(), e);
         }
-
-        // 다운로드 대상 파일 식별(서버에는 있지만 클라이언트에 없는 파일)
-        List<String> filesToDownload = new ArrayList<>();
-        for (FileMeta serverFile : serverFiles) {
-            String serverRelativePath = extractRelativePath(serverFile);
-            if (!clientFileMap.containsKey(serverRelativePath)) {
-                filesToDownload.add(serverRelativePath);
-            }
-        }
-
-        // 충돌 파일 식별
-        List<String> conflictFiles = new ArrayList<>();
-        // 나중에 충돌로직 구현
-        // 버전 관리를 위해서 구현해야함 현재는 그냥 덮어쓰기
-        // 변경된 파일을 감지하는 로직 추가 필요
-
-        // 서버 파일 메타데이터 토큰 DTO로 변환
-        List<FileMetaDTO> serverFilesDTOs = serverFiles.stream()
-                .map(this::convertToDTO)
-                .collect(Collectors.toList());
-
-        // 결과 반환
-        SyncResult result = new SyncResult();
-        result.setServerFiles(serverFilesDTOs);
-        result.setFilesToUpload(filesToUpload);
-        result.setFilesToDownload(filesToDownload);
-        result.setConflictFiles(conflictFiles);
-
-        return result;
-    }
-
-    // 상대 경로 추출 메서드
-    public String extractRelativePath(FileMeta file){
-        String s3Key = file.getS3Key();
-        String prefix = String.format("users/%d/sync-folders/%d/",file.getUser().getId(), file.getSyncFolder().getId());
-
-        return s3Key.startsWith(prefix)
-                ? s3Key.substring(prefix.length())
-                : "";
     }
 
     /**
@@ -591,23 +509,14 @@ public class FileService {
      *
      * @param userId   사용자 ID
      * @param folderId 폴더 ID
-     * @param relativePath 파일의 상대경로
+     * @param path     폴더 기준 실제 상대 경로 (파일명 포함)
      * @return 파일 메타데이터
      */
     @Transactional(readOnly = true)
-    public FileMetaDTO getFileMetadata(Long userId, Long folderId, String relativePath) {
+    public FileMetaDTO getFileMetadata(Long userId, Long folderId, String path) {
         // 폴더 접근 권한 검증
         validateFolderAccess(userId, folderId);
-
-        // s3 키 생성
-        String s3Key = String.format("users/%d/sync-folders/%d/%s", userId, folderId, relativePath);
-
-        // s3키로 파일 메타 데이터 조회
-        FileMeta fileMeta = fileMetaRepository.findByUserIdAndSyncFolderIdAndS3Key(userId, folderId, s3Key)
-                .orElseThrow(() -> new ResourceNotFoundException("파일을 찾을 수 없습니다: " + relativePath));
-
-        // 엔티티를 dto로 변환하여 반환
-        return convertToDTO(fileMeta);
+        return convertToDTO(findLiveFile(folderId, path));
     }
 
     /**
@@ -624,8 +533,9 @@ public class FileService {
         // 해시값 설정
         dto.setHash(fileMeta.getHash());
 
-        // 상대 경로 설정(s3키에서 추출 또는 별도의 필드 "" 사용)
-        dto.setRelativePath(extractRelativePath(fileMeta));
+        // 폴더 기준 실제 경로 (파일명 포함). S3 키 구조는 내보내지 않는다
+        dto.setRelativePath(fileMeta.getRelativePath());
+        dto.setVersion(fileMeta.getCurrentVersion());
 
         // 파일 id 설정
         if (fileMeta.getId() != null) {
@@ -651,7 +561,7 @@ public class FileService {
     }
 
     /**
-     * 특정 사용자와 폴더의 파일 메타데이터 조회
+     * 폴더의 파일 목록 (삭제된 파일 제외, 경로순)
      *
      * @param userId       사용자 ID
      * @param syncFolderId 폴더 ID
@@ -662,17 +572,13 @@ public class FileService {
         // 폴더 접근 권한 검증
         validateFolderAccess(userId, syncFolderId);
 
-        // 사용자와 폴더 id로 파일 조회
-        List<FileMeta> files = fileMetaRepository.findByUserIdAndSyncFolderId(userId, syncFolderId);
-
-        // 엔티티를 dto로 변환하여 반환
-        return files.stream()
+        return fileMetaRepository.findBySyncFolderIdAndDeletedFalseOrderByRelativePathAsc(syncFolderId).stream()
                 .map(this::convertToDTO)
                 .collect(Collectors.toList());
     }
 
     /**
-     * 파일명으로 파일 검색
+     * 경로(파일명 포함)에 키워드가 들어간 파일 검색 (삭제된 파일 제외)
      *
      * @param userId  사용자 ID (권한 검증용)
      * @param keyword 검색 키워드
@@ -683,11 +589,8 @@ public class FileService {
         // 사용자 존재 여부 확인
         userRepository.findById(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("사용자를 찾을 수 없습니다: " + userId));
-        // S3 키로 검색
-        List<FileMeta> files = fileMetaRepository.findByUserIdAndS3KeyContaining(userId, keyword);
 
-        // dto로 변환하여 반환
-        return files.stream()
+        return fileMetaRepository.searchByRelativePath(userId, keyword).stream()
                 .map(this::convertToDTO)
                 .collect(Collectors.toList());
     }
