@@ -51,7 +51,7 @@ public class FileService {
     @Value("${cloud.aws.s3.bucket}")
     private String bucketName;
 
-    // 스냅샷 주기 K (docs/design.md 2.4). 5단계에서 shouldForceSnapshot이 사용한다
+    // 스냅샷 주기 K (docs/design.md 2.4). K버전마다 전체본을 저장한다. 0 이하면 주기 규칙을 끈다(실험용)
     @Value("${xor.snapshot.interval:5}")
     private int snapshotInterval;
 
@@ -170,9 +170,11 @@ public class FileService {
                 newVersion = currentVersion + 1;
                 status = UploadStatus.UPDATED;
 
-                // 저장 방식 결정: 스냅샷 규칙에 해당하지 않으면 DIFF 번들을 시도한다
-                if (!shouldForceSnapshot(fileMeta, newVersion)) {
-                    bundle = tryBuildVerifiedBundle(fileMeta, newFile, hash, size, workDir);
+                // 저장 방식 결정: 스냅샷 규칙에 해당하지 않으면 DIFF 번들을 시도한다.
+                // 충돌을 거친 버전(conflictWith)도 같은 규칙을 따른다
+                DiffChain chain = diffChainSinceLastSnapshot(fileMeta);
+                if (!shouldForceSnapshot(fileMeta, chain)) {
+                    bundle = tryBuildVerifiedBundle(fileMeta, newFile, hash, size, workDir, chain.storedBytes());
                 }
             }
 
@@ -246,26 +248,51 @@ public class FileService {
         }
     }
 
+    // 마지막 스냅샷 이후 쌓인 DIFF 버전의 개수와 저장 크기(storedSize) 합
+    private record DiffChain(int count, long storedBytes) {
+    }
+
+    private DiffChain diffChainSinceLastSnapshot(FileMeta fileMeta) {
+        List<FileVersion> all = fileVersionRepository.findByFileMeta_IdOrderByVersionNumberAsc(fileMeta.getId());
+        int count = 0;
+        long storedBytes = 0;
+        for (int i = all.size() - 1; i >= 0 && all.get(i).getType() == VersionType.DIFF; i--) {
+            count++;
+            storedBytes += all.get(i).getStoredSize();
+        }
+        return new DiffChain(count, storedBytes);
+    }
+
     /**
-     * 스냅샷 규칙 (docs/design.md 2.4). 참이면 이번 버전을 DIFF 없이 전체본으로 저장한다.
-     *
-     * TODO(5단계 BE 스냅샷): 아래 두 규칙을 여기에 구현한다.
-     *   1. 마지막 스냅샷 이후 DIFF가 K-1개 쌓였다 (K = snapshotInterval)
-     *   2. 마지막 스냅샷 이후 DIFF의 storedSize 합 + 이번 번들 크기 >= 이번 원본 크기
-     *      (번들 크기가 필요하므로 tryBuildVerifiedBundle의 "이득 없음" 검사 자리에서 함께 본다)
-     * 지금은 삭제된 파일을 되살리는 경우만 강제한다.
+     * 스냅샷 규칙 중 번들을 만들어 보기 전에 판정할 수 있는 것 (docs/design.md 2.4).
+     * 참이면 이번 버전을 DIFF 없이 전체본으로 저장한다.
+     *   - 삭제된 파일을 되살리는 업로드
+     *   - 규칙 1: 마지막 스냅샷 이후 DIFF가 K-1개 쌓였다 (K = snapshotInterval). 복원 시 적용할 번들이 최대 K-1개로 묶인다
+     * 규칙 2(누적 크기)는 번들 크기가 필요해 tryBuildVerifiedBundle에서 본다.
      */
-    private boolean shouldForceSnapshot(FileMeta fileMeta, int newVersion) {
-        return fileMeta.isDeleted();
+    private boolean shouldForceSnapshot(FileMeta fileMeta, DiffChain chain) {
+        if (fileMeta.isDeleted()) {
+            return true;
+        }
+        if (snapshotInterval >= 1 && chain.count() >= snapshotInterval - 1) {
+            System.out.println("[업로드] 스냅샷 주기(K=" + snapshotInterval + ")에 도달해 SNAPSHOT으로 저장: "
+                    + fileMeta.getRelativePath());
+            return true;
+        }
+        return false;
     }
 
     /**
      * 이전 본(latest)과 새 본으로 DIFF 번들을 만들고 자기 검증까지 마친 번들 경로를 돌려준다.
      * 다음 중 하나라도 해당하면 null(= SNAPSHOT으로 저장):
      * latest가 없거나 DB의 해시와 다름, diff 대상이 아님(바이너리·유형 불일치),
-     * 번들을 이전 본에 적용한 결과가 새 본과 다름, 번들이 원본보다 작지 않음.
+     * 번들을 이전 본에 적용한 결과가 새 본과 다름,
+     * 마지막 스냅샷 이후 DIFF의 저장 크기 합 + 이번 번들 크기가 원본 크기 이상(스냅샷 규칙 2).
+     *
+     * @param chainStoredBytes 마지막 스냅샷 이후 쌓인 DIFF의 storedSize 합
      */
-    private Path tryBuildVerifiedBundle(FileMeta fileMeta, Path newFile, String newHash, long newSize, Path workDir) {
+    private Path tryBuildVerifiedBundle(FileMeta fileMeta, Path newFile, String newHash, long newSize, Path workDir,
+                                        long chainStoredBytes) {
         String fileName = fileMeta.getOriginalName();
         try {
             Path prevFile = workDir.resolve("prev");
@@ -297,8 +324,12 @@ public class FileService {
                 return null;
             }
 
-            // diff는 최적화일 뿐이다. 전체본보다 작지 않으면 쓰지 않는다
-            if (Files.size(bundle) >= newSize) {
+            // 스냅샷 규칙 2: diff는 최적화일 뿐이다. 마지막 스냅샷 이후 쌓인 DIFF와 이번 번들을 합쳐
+            // 전체본 하나보다 작지 않으면 전체본으로 저장해 체인을 새로 시작한다 (체인이 비어 있으면 "번들 >= 원본")
+            long bundleSize = Files.size(bundle);
+            if (chainStoredBytes + bundleSize >= newSize) {
+                System.out.printf("[업로드] 누적 diff 크기(%d + %d바이트)가 원본(%d바이트) 이상이라 SNAPSHOT으로 저장: %s%n",
+                        chainStoredBytes, bundleSize, newSize, fileMeta.getRelativePath());
                 return null;
             }
             return bundle;
