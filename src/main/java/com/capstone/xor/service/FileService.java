@@ -537,44 +537,53 @@ public class FileService {
     }
 
     /**
-     * 파일 삭제 메서드
+     * 파일 삭제 (docs/design.md 2.5 삭제): 행을 지우지 않고 삭제 표시(툼스톤)만 한다.
+     * S3 객체와 버전 기록은 그대로 남아 삭제된 파일의 옛 버전도 복원할 수 있고,
+     * 같은 경로에 다시 업로드가 오면 uploadFile이 이 FileMeta를 되살려 버전 번호를 이어 간다.
+     * 업로드와 같은 폴더 행 잠금 아래에서 changeSeq를 올려, 다른 기기의 변경 목록에 삭제가 한 건으로 전달된다.
      *
-     * @param userId   사용자 ID
-     * @param folderId 폴더 ID
-     * @param fileId   파일 ID
-     * @throws ResourceNotFoundException 파일을 찾을 수 없는 경우
-     * @throws AccessDeniedException     접근 권한이 없는 경우
+     * @param baseVersion 클라이언트가 알고 있던 서버 버전 (생략하면 검사하지 않음).
+     *                    서버 현재 버전과 다르면 409 — 그 사이의 수정이 삭제를 이긴다
+     * @param deviceId    삭제한 기기 (FileMeta.lastDeviceId에 남는다)
+     * @return 폴더의 현재 changeSeq
      */
     @Transactional
-    public void deleteFile(Long userId, Long folderId, Long fileId) {
-        System.out.println("[deleteFile] userId: " + userId + ", folderId: " + folderId + ", fileId: " + fileId);
-        // 파일 메타 데이터 조회
+    public long deleteFile(Long userId, Long folderId, Long fileId, Integer baseVersion, String deviceId) {
+        SyncFolder folder = lockFolder(userId, folderId);
+
         FileMeta fileMeta = fileMetaRepository.findById(fileId)
                 .orElseThrow(() -> new ResourceNotFoundException("파일을 찾을 수 없습니다: " + fileId));
-
-        // 권한 검증 (파일의 사용자 id와 폴더 id가 요청과 일치하는지 검사
         if (!fileMeta.getUser().getId().equals(userId)) {
             throw new AccessDeniedException("이 파일에 대한 접근 권한이 없습니다.");
         }
-
         if (!fileMeta.getSyncFolder().getId().equals(folderId)) {
             throw new AccessDeniedException("잘못된 폴더 접근입니다.");
         }
 
-        // S3 파일 prefix구하기
-        String s3Key = fileMeta.getS3Key();
-        int latestIdx = s3Key.indexOf("/latest");
-        if (latestIdx == -1) {
-            throw new IllegalStateException("S3 키 형식이 잘못되었습니다: " + s3Key);
+        // 이미 삭제된 파일은 아무것도 바꾸지 않는다 (재시도해도 결과가 같다)
+        if (fileMeta.isDeleted()) {
+            return folder.getChangeSeq();
         }
-        String basePrefix = s3Key.substring(0, latestIdx);
 
-        // S3에서 prefix로 시작하는 모든 객체 삭제
-        deleteAllS3ObjectsWithPrefix(basePrefix + "/");
+        if (baseVersion != null && baseVersion != fileMeta.getCurrentVersion()) {
+            throw new ConflictException("서버의 현재 버전(v" + fileMeta.getCurrentVersion() + ")이 baseVersion(v"
+                    + baseVersion + ")과 달라 삭제하지 않았습니다: " + fileMeta.getRelativePath(), new FileChange(fileMeta));
+        }
 
-        // DB에서 파일 메타데이터 삭제
-        fileMetaRepository.delete(fileMeta);
-        System.out.printf("[%s] 파일 및 관련 버전 전체 삭제 완료%n", fileMeta.getOriginalName());
+        LocalDateTime now = LocalDateTime.now();
+        folder.setChangeSeq(folder.getChangeSeq() + 1);
+        syncFolderRepository.save(folder);
+
+        fileMeta.setDeleted(true);
+        fileMeta.setDeletedAt(now);
+        fileMeta.setChangeSeq(folder.getChangeSeq());
+        fileMeta.setLastDeviceId(deviceId);
+        fileMeta.setLastModified(now);
+        fileMetaRepository.save(fileMeta);
+
+        System.out.printf("[삭제] %s v%d 삭제 표시 (changeSeq %d)%n",
+                fileMeta.getRelativePath(), fileMeta.getCurrentVersion(), folder.getChangeSeq());
+        return folder.getChangeSeq();
     }
 
     /**

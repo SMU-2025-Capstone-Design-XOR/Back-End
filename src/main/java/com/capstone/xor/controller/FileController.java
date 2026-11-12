@@ -17,7 +17,7 @@ import org.springframework.web.multipart.MultipartFile;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -185,19 +185,22 @@ public class FileController {
     }
 
     /**
-     * 특정 파일 삭제
+     * 특정 파일 삭제 (삭제 표시만 한다. S3 객체와 버전 기록은 남는다)
      *
      * @param userId         사용자 ID
      * @param folderId       폴더 ID
      * @param fileId         파일 ID
+     * @param baseVersion    클라이언트가 알고 있던 서버 버전 (선택). 서버 현재 버전과 다르면 409 { current }
      * @param authentication 인증 정보
-     * @return 삭제 결과 메시지
+     * @return { changeSeq, message }. 이미 삭제된 파일이면 아무것도 바꾸지 않고 현재 changeSeq를 돌려준다
      */
     @DeleteMapping("/users/{userId}/sync-folders/{folderId}/files/{fileId}")
-    public ResponseEntity<Map<String, String>> deleteFile(
+    public ResponseEntity<Map<String, Object>> deleteFile(
             @PathVariable Long userId,
             @PathVariable Long folderId,
             @PathVariable Long fileId,
+            @RequestParam(value = "baseVersion", required = false) Integer baseVersion,
+            @RequestHeader(value = "X-Device-Id", required = false) String deviceId,
             Authentication authentication) {
 
         // jwt검증 인증
@@ -205,13 +208,17 @@ public class FileController {
         if (!userId.equals(authenticatedUserId)) {
             throw new AccessDeniedException("접근 권한이 없습니다.");
         }
+        if (baseVersion != null && baseVersion < 0) {
+            throw new IllegalArgumentException("baseVersion은 0 이상이어야 합니다.");
+        }
 
         // 파일 삭제 서비스 호출
-        fileService.deleteFile(userId, folderId, fileId);
+        long changeSeq = fileService.deleteFile(userId, folderId, fileId, baseVersion, truncate(deviceId, 64));
 
         // 성공 응답 반환
-        Map<String, String> response = new HashMap<>();
-        response.put("message", " 파일이 성공적으로 삭제되었습니다.");
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("changeSeq", changeSeq);
+        response.put("message", "파일이 삭제되었습니다.");
 
         return ResponseEntity.ok(response);
     }

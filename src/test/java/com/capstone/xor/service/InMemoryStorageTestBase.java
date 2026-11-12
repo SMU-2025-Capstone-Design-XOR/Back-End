@@ -95,6 +95,8 @@ abstract class InMemoryStorageTestBase {
 
         when(fileMetaRepository.findBySyncFolderIdAndRelativePath(anyLong(), anyString())).thenAnswer(inv ->
                 files.stream().filter(f -> f.getRelativePath().equals(inv.getArgument(1))).findFirst());
+        when(fileMetaRepository.findById(anyLong())).thenAnswer(inv ->
+                files.stream().filter(f -> f.getId().equals(inv.getArgument(0))).findFirst());
         when(fileMetaRepository.save(any(FileMeta.class))).thenAnswer(inv -> {
             FileMeta f = inv.getArgument(0);
             if (f.getId() == null) {
