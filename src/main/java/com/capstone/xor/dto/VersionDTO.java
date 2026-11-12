@@ -24,4 +24,5 @@ public class VersionDTO {
     private String deviceName; // 저장한 기기 이름
     private LocalDateTime createdDate; // 생성 일시
     private Integer conflictWith; // 충돌을 거쳐 저장된 버전이면 맞부딪힌 버전 번호
+    private String note; // 버전 메모 (없으면 null)
 }

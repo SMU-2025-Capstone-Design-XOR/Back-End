@@ -18,6 +18,8 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.request.RequestAttributes;
@@ -26,6 +28,7 @@ import org.springframework.web.context.request.RequestContextHolder;
 import java.io.File;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/users/{userId}/sync-folders/{folderId}/files/{fileId}")
@@ -52,6 +55,33 @@ public class FileVersionController {
                 .toList();
 
         return ResponseEntity.ok(result);
+    }
+
+    /**
+     * 버전 메모 수정. 본문 { "note": "..." }. 앞뒤 공백을 떼고, 비어 있으면 메모를 지운다(null).
+     * 길이는 FileVersion.NOTE_MAX_LENGTH(500자)까지.
+     */
+    @PutMapping("/versions/{version}/note")
+    public ResponseEntity<VersionDTO> updateVersionNote(
+            @PathVariable Long userId,
+            @PathVariable Long folderId,
+            @PathVariable("fileId") Long fileMetaId,
+            @PathVariable int version,
+            @RequestBody Map<String, String> body,
+            Authentication authentication) {
+
+        loadOwnedFile(userId, folderId, fileMetaId, authentication);
+
+        String note = body.get("note");
+        note = note == null ? "" : note.strip();
+        if (note.length() > FileVersion.NOTE_MAX_LENGTH) {
+            throw new IllegalArgumentException("메모는 " + FileVersion.NOTE_MAX_LENGTH + "자까지 쓸 수 있습니다.");
+        }
+
+        FileVersion fileVersion = fileVersionRepository.findByFileMeta_IdAndVersionNumber(fileMetaId, version)
+                .orElseThrow(() -> new ResourceNotFoundException("버전을 찾을 수 없습니다: v" + version));
+        fileVersion.setNote(note.isEmpty() ? null : note);
+        return ResponseEntity.ok(toDTO(fileVersionRepository.save(fileVersion)));
     }
 
     // 특정 버전 복원본 다운로드 (원래 파일명으로 내려준다)
@@ -111,6 +141,7 @@ public class FileVersionController {
                 .deviceName(v.getDeviceName())
                 .createdDate(v.getCreatedAt())
                 .conflictWith(v.getConflictWith())
+                .note(v.getNote())
                 .build();
     }
 }

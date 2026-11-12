@@ -1,6 +1,8 @@
 package com.capstone.xor.controller;
 
 import com.capstone.xor.entity.FileMeta;
+import com.capstone.xor.entity.FileVersion;
+import com.capstone.xor.entity.VersionType;
 import com.capstone.xor.entity.SyncFolder;
 import com.capstone.xor.entity.User;
 import com.capstone.xor.repository.FileMetaRepository;
@@ -14,6 +16,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.MediaType;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.core.Authentication;
@@ -40,6 +43,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.authentication;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -180,6 +184,100 @@ class FileVersionControllerTest {
                 .andReturn();
 
         assertNull(result.getResponse().getHeader("Content-Disposition"));
+    }
+
+    // ───── 버전 메모 ─────
+
+    private static String noteUrl(int version) {
+        return "/users/" + USER_ID + "/sync-folders/" + FOLDER_ID + "/files/" + FILE_ID + "/versions/" + version + "/note";
+    }
+
+    private static String noteBody(String note) throws Exception {
+        return new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(java.util.Map.of("note", note));
+    }
+
+    private FileVersion givenVersion(int version, String note) {
+        FileVersion v = FileVersion.builder()
+                .id(1000L + version).versionNumber(version).type(VersionType.SNAPSHOT)
+                .s3Key("k").hash("h").originalSize(10).storedSize(10).note(note).build();
+        when(fileVersionRepository.findByFileMeta_IdAndVersionNumber(FILE_ID, version)).thenReturn(Optional.of(v));
+        when(fileVersionRepository.save(any(FileVersion.class))).thenAnswer(inv -> inv.getArgument(0));
+        return v;
+    }
+
+    @Test
+    void 메모를_저장하면_앞뒤_공백을_떼고_응답과_목록에_나온다() throws Exception {
+        givenFile("a.txt");
+        FileVersion v = givenVersion(2, null);
+
+        mockMvc.perform(put(noteUrl(2)).with(authentication(authOf(USER_ID)))
+                        .contentType(MediaType.APPLICATION_JSON).content(noteBody("  2장 실험 설계 문단 추가\n")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.versionNumber").value(2))
+                .andExpect(jsonPath("$.note").value("2장 실험 설계 문단 추가"));
+        assertEquals("2장 실험 설계 문단 추가", v.getNote());
+
+        when(fileVersionRepository.findByFileMeta_IdOrderByVersionNumberAsc(FILE_ID)).thenReturn(List.of(v));
+        mockMvc.perform(get("/users/" + USER_ID + "/sync-folders/" + FOLDER_ID + "/files/" + FILE_ID + "/versions")
+                        .with(authentication(authOf(USER_ID))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].note").value("2장 실험 설계 문단 추가"));
+    }
+
+    @Test
+    void 빈_메모는_메모를_지운다() throws Exception {
+        givenFile("a.txt");
+        FileVersion v = givenVersion(1, "예전 메모");
+
+        mockMvc.perform(put(noteUrl(1)).with(authentication(authOf(USER_ID)))
+                        .contentType(MediaType.APPLICATION_JSON).content(noteBody("   ")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.note").doesNotExist());
+        assertNull(v.getNote());
+    }
+
+    @Test
+    void 메모는_500자까지이고_넘으면_400이다() throws Exception {
+        givenFile("a.txt");
+        FileVersion v = givenVersion(1, null);
+
+        mockMvc.perform(put(noteUrl(1)).with(authentication(authOf(USER_ID)))
+                        .contentType(MediaType.APPLICATION_JSON).content(noteBody("가".repeat(500))))
+                .andExpect(status().isOk());
+        assertEquals(500, v.getNote().length());
+
+        mockMvc.perform(put(noteUrl(1)).with(authentication(authOf(USER_ID)))
+                        .contentType(MediaType.APPLICATION_JSON).content(noteBody("가".repeat(501))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400));
+        assertEquals(500, v.getNote().length(), "거부된 메모는 저장되지 않는다");
+    }
+
+    @Test
+    void 없는_버전의_메모는_404이다() throws Exception {
+        givenFile("a.txt");
+        when(fileVersionRepository.findByFileMeta_IdAndVersionNumber(FILE_ID, 9)).thenReturn(Optional.empty());
+
+        mockMvc.perform(put(noteUrl(9)).with(authentication(authOf(USER_ID)))
+                        .contentType(MediaType.APPLICATION_JSON).content(noteBody("메모")))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void 다른_사용자나_다른_폴더의_파일에는_메모를_쓸_수_없다() throws Exception {
+        givenFile("a.txt");
+        givenVersion(1, null);
+
+        mockMvc.perform(put(noteUrl(1)).with(authentication(authOf(2L)))
+                        .contentType(MediaType.APPLICATION_JSON).content(noteBody("메모")))
+                .andExpect(status().isForbidden());
+        // 경로의 폴더가 파일의 폴더와 다르다
+        mockMvc.perform(put("/users/" + USER_ID + "/sync-folders/99/files/" + FILE_ID + "/versions/1/note")
+                        .with(authentication(authOf(USER_ID)))
+                        .contentType(MediaType.APPLICATION_JSON).content(noteBody("메모")))
+                .andExpect(status().isForbidden());
+
+        verify(fileVersionRepository, never()).save(any());
     }
 
     @Test

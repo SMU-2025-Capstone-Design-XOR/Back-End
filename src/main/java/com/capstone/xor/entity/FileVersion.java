@@ -74,4 +74,11 @@ public class FileVersion {
 
     // 충돌을 거쳐 저장된 버전이면 맞부딪힌 버전 번호, 아니면 null
     private Integer conflictWith;
+
+    // 버전 메모의 최대 길이(글자 수)
+    public static final int NOTE_MAX_LENGTH = 500;
+
+    // 사용자가 적은 버전 메모 (없으면 null). 서버에 두어 다른 기기에서도 보인다
+    @Column(length = NOTE_MAX_LENGTH)
+    private String note;
 }
