@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -186,8 +187,16 @@ public class VersionCodec {
                 String nextText = nextBytes.length <= MAX_TEXT_BYTES ? decodeStrictUtf8(nextBytes) : null;
                 String entry = "p/" + index++;
                 if (prevText != null && nextText != null) {
-                    writeEntry(zos, entry, makePatch(prevText, nextText).getBytes(StandardCharsets.UTF_8));
-                    parts.add(new Part(path, OP_PATCH, entry));
+                    // 패치와 통째 중 압축했을 때 작은 쪽을 담는다.
+                    // 많이 바뀐 파트의 패치는 "이전 내용 전체 삭제 + 새 내용 전체 추가"가 되어 통째보다 커진다
+                    byte[] patch = makePatch(prevText, nextText).getBytes(StandardCharsets.UTF_8);
+                    if (deflatedSize(patch) < deflatedSize(nextBytes)) {
+                        writeEntry(zos, entry, patch);
+                        parts.add(new Part(path, OP_PATCH, entry));
+                    } else {
+                        writeEntry(zos, entry, nextBytes);
+                        parts.add(new Part(path, OP_FULL, entry));
+                    }
                 } else {
                     writeEntry(zos, entry, nextBytes);
                     parts.add(new Part(path, OP_FULL, entry));
@@ -465,6 +474,23 @@ public class VersionCodec {
     private byte[] readEntry(ZipFile zip, ZipEntry entry) throws IOException {
         try (InputStream in = zip.getInputStream(entry)) {
             return in.readAllBytes();
+        }
+    }
+
+    /** zip에 담겼을 때의 크기(DEFLATE 기본 수준). 파트를 패치로 담을지 통째로 담을지 고르는 데 쓴다. */
+    private static int deflatedSize(byte[] content) {
+        Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
+        try {
+            deflater.setInput(content);
+            deflater.finish();
+            byte[] buffer = new byte[8192];
+            int total = 0;
+            while (!deflater.finished()) {
+                total += deflater.deflate(buffer);
+            }
+            return total;
+        } finally {
+            deflater.end();
         }
     }
 

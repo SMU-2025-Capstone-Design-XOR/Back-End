@@ -63,6 +63,16 @@ class VersionCodecTest {
         return parts;
     }
 
+    /** 서로 다른 문단 n개. 패치가 통째보다 작아지려면 본문이 어느 정도 길어야 한다. */
+    private static String paragraphs(int n) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            sb.append("<w:p w:id=\"").append(Integer.toHexString(i * 0x9E3779B1)).append("\">문단 ")
+                    .append(i).append(" 내용 ").append(Long.toString(i * 7919L + 104729L, 36)).append("</w:p>");
+        }
+        return sb.toString();
+    }
+
     private static final byte[] PNG_1 = {(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, (byte) 0xFF, (byte) 0xFE, 0x00, 0x01};
     private static final byte[] PNG_2 = {(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, (byte) 0xC0, (byte) 0xC1, 0x7F, 0x02};
 
@@ -187,8 +197,8 @@ class VersionCodecTest {
 
     @Test
     void OOXML_본문_수정은_PATCH로_담긴다() throws IOException {
-        Path v1 = ooxml(docxParts("<w:p>안녕하세요</w:p>"));
-        Path v2 = ooxml(docxParts("<w:p>안녕하세요, 반갑습니다</w:p>"));
+        Path v1 = ooxml(docxParts(paragraphs(60) + "<w:p>안녕하세요</w:p>"));
+        Path v2 = ooxml(docxParts(paragraphs(60) + "<w:p>안녕하세요, 반갑습니다</w:p>"));
 
         Path bundle = tmp.resolve("b.zip");
         Manifest manifest = codec.buildBundle(v1, v2, "a.docx", 1, bundle);
@@ -206,9 +216,24 @@ class VersionCodecTest {
     }
 
     @Test
+    void OOXML_많이_바뀐_텍스트_파트는_패치보다_작은_FULL로_담긴다() throws IOException {
+        // 본문이 통째로 다른 내용이 되면 패치는 "이전 전체 삭제 + 새 전체 추가"라서 통째보다 크다
+        Path v1 = ooxml(docxParts(paragraphs(60)));
+        Path v2 = ooxml(docxParts("<w:p>전혀 다른 짧은 본문</w:p>"));
+
+        Path bundle = tmp.resolve("b.zip");
+        Manifest manifest = codec.buildBundle(v1, v2, "a.docx", 1, bundle);
+        assertEquals(List.of(new Part("word/document.xml", VersionCodec.OP_FULL, "p/0")), manifest.parts());
+
+        Path out = tmp.resolve("out.docx");
+        codec.applyBundle(v1, bundle, out);
+        assertEquals(codec.contentHash(v2), codec.contentHash(out));
+    }
+
+    @Test
     void OOXML_파트_추가() throws IOException {
-        Map<String, byte[]> p1 = docxParts("<w:p>본문</w:p>");
-        Map<String, byte[]> p2 = docxParts("<w:p>본문</w:p><w:drawing/>");
+        Map<String, byte[]> p1 = docxParts(paragraphs(60) + "<w:p>본문</w:p>");
+        Map<String, byte[]> p2 = docxParts(paragraphs(60) + "<w:p>본문</w:p><w:drawing/>");
         p2.put("word/media/image1.png", PNG_1);               // 바이너리 파트 추가
         p2.put("word/footer1.xml", utf8("<w:ftr>바닥글</w:ftr>")); // 텍스트 파트 추가 (기존 코드에서 patch_make(null, …) 예외가 나던 경우)
         Path v1 = ooxml(p1);
