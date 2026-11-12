@@ -107,6 +107,7 @@ public class FileVersionController {
                 .originalSize(v.getOriginalSize())
                 .storedSize(v.getStoredSize())
                 .hash(v.getHash())
+                .deviceId(v.getDeviceId())
                 .deviceName(v.getDeviceName())
                 .createdDate(v.getCreatedAt())
                 .conflictWith(v.getConflictWith())

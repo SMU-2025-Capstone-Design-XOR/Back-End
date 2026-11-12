@@ -4,6 +4,7 @@ import com.capstone.xor.dto.ChangesResponse;
 import com.capstone.xor.dto.FileMetaDTO;
 import com.capstone.xor.dto.UploadResult;
 import com.capstone.xor.service.FileService;
+import com.capstone.xor.util.DeviceHeaders;
 import com.capstone.xor.util.FileUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
@@ -56,14 +57,9 @@ public class FileController {
 
         // 파일 업로드 처리
         UploadResult result = fileService.uploadFile(userId, folderId, file, relativePath,
-                baseVersion, hash, conflictWith, truncate(deviceId, 64), truncate(deviceName, 255));
+                baseVersion, hash, conflictWith, DeviceHeaders.deviceId(deviceId), DeviceHeaders.deviceName(deviceName));
 
         return ResponseEntity.ok(result);
-    }
-
-    private String truncate(String value, int maxLength) {
-        if (value == null || value.isBlank()) return null;
-        return value.length() > maxLength ? value.substring(0, maxLength) : value;
     }
 
     // 변경 목록: since 이후 바뀐 파일들의 현재 상태 (삭제 표시 포함)
@@ -200,7 +196,7 @@ public class FileController {
         }
 
         // 파일 삭제 서비스 호출
-        long changeSeq = fileService.deleteFile(userId, folderId, fileId, baseVersion, truncate(deviceId, 64));
+        long changeSeq = fileService.deleteFile(userId, folderId, fileId, baseVersion, DeviceHeaders.deviceId(deviceId));
 
         // 성공 응답 반환
         Map<String, Object> response = new LinkedHashMap<>();

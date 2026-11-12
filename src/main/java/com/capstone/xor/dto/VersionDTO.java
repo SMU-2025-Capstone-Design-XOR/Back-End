@@ -20,6 +20,7 @@ public class VersionDTO {
     private long originalSize; // 원본 크기
     private long storedSize; // 이 버전 때문에 실제로 저장된 크기
     private String hash; // 원본 SHA-256
+    private String deviceId; // 저장한 기기 ID (X-Device-Id)
     private String deviceName; // 저장한 기기 이름
     private LocalDateTime createdDate; // 생성 일시
     private Integer conflictWith; // 충돌을 거쳐 저장된 버전이면 맞부딪힌 버전 번호
