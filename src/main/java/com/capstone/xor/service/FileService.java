@@ -2,6 +2,7 @@ package com.capstone.xor.service;
 
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.model.*;
+import com.capstone.xor.dto.ChangesResponse;
 import com.capstone.xor.dto.FileChange;
 import com.capstone.xor.dto.FileMetaDTO;
 import com.capstone.xor.dto.SyncRequest;
@@ -63,13 +64,40 @@ public class FileService {
      * @throws AccessDeniedException     접근 권한이 없을 경우 발생
      * @throws ResourceNotFoundException 폴더를 찾을 수 없을 경우 발생
      */
-    private void validateFolderAccess(Long userId, Long syncFolderId) {
+    private SyncFolder validateFolderAccess(Long userId, Long syncFolderId) {
         SyncFolder syncFolder = syncFolderRepository.findById(syncFolderId)
                 .orElseThrow(() -> new ResourceNotFoundException("폴더를 찾을 수 없습니다: " + syncFolderId));
         // 사용자와 폴더의 소유자가 일치하는지 확인
         if (!syncFolder.getUser().getId().equals(userId)) {
             throw new AccessDeniedException("해당 폴더에는 접근 권한이 없습니다: 사용자 ID" + userId);
         }
+        return syncFolder;
+    }
+
+    /**
+     * 변경 목록 (docs/design.md 2.5): since 이후 바뀐 파일들의 현재 상태를 changeSeq 순으로 돌려준다.
+     * 한 파일이 여러 번 바뀌어도 한 건이고, 삭제된 파일은 deleted=true로 온다. since=0이면 폴더의 모든 파일이다.
+     *
+     * 폴더의 변경은 폴더 행 잠금 아래에서 일련번호 순으로 커밋되므로, 어떤 번호의 변경이 보이면 그보다 작은 번호의 변경도 모두 보인다.
+     * cursor는 폴더를 먼저 읽고 파일을 나중에 읽어 정하고, 그 사이에 커밋된 변경이 목록에 들어왔으면 그 번호까지 올린다.
+     * 따라서 cursor 이하의 변경은 빠짐없이 목록에 있다.
+     */
+    @Transactional(readOnly = true)
+    public ChangesResponse getChanges(Long userId, Long syncFolderId, long since) {
+        if (since < 0) {
+            throw new IllegalArgumentException("since는 0 이상이어야 합니다.");
+        }
+        SyncFolder folder = validateFolderAccess(userId, syncFolderId);
+        long cursor = folder.getChangeSeq();
+
+        List<FileChange> changes = fileMetaRepository
+                .findBySyncFolderIdAndChangeSeqGreaterThanOrderByChangeSeqAsc(syncFolderId, since).stream()
+                .map(FileChange::new)
+                .toList();
+        if (!changes.isEmpty()) {
+            cursor = Math.max(cursor, changes.get(changes.size() - 1).getChangeSeq());
+        }
+        return new ChangesResponse(cursor, changes);
     }
 
     /**

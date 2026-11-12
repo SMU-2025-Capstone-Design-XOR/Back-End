@@ -84,7 +84,14 @@ abstract class InMemoryStorageTestBase {
         folder.setFolderPath("/test/path");
 
         when(syncFolderRepository.findByIdForUpdate(FOLDER_ID)).thenReturn(Optional.of(folder));
+        when(syncFolderRepository.findById(FOLDER_ID)).thenReturn(Optional.of(folder));
         when(userRepository.getReferenceById(USER_ID)).thenReturn(user);
+
+        when(fileMetaRepository.findBySyncFolderIdAndChangeSeqGreaterThanOrderByChangeSeqAsc(anyLong(), anyLong()))
+                .thenAnswer(inv -> files.stream()
+                        .filter(f -> f.getChangeSeq() > inv.<Long>getArgument(1))
+                        .sorted(Comparator.comparingLong(FileMeta::getChangeSeq))
+                        .toList());
 
         when(fileMetaRepository.findBySyncFolderIdAndRelativePath(anyLong(), anyString())).thenAnswer(inv ->
                 files.stream().filter(f -> f.getRelativePath().equals(inv.getArgument(1))).findFirst());
@@ -142,8 +149,19 @@ abstract class InMemoryStorageTestBase {
     }
 
     protected UploadResult upload(String dir, String name, byte[] content, Integer baseVersion) {
+        return uploadAs("dev-1", "기기1", dir, name, content, baseVersion, null);
+    }
+
+    // 기기를 지정한 업로드 (두 기기 시나리오용)
+    protected UploadResult uploadAs(String deviceId, String deviceName, String dir, String name, byte[] content,
+                                    Integer baseVersion, Integer conflictWith) {
         MockMultipartFile file = new MockMultipartFile("file", name, "application/octet-stream", content);
-        return fileService.uploadFile(USER_ID, FOLDER_ID, file, dir, baseVersion, null, null, "dev-1", "기기1");
+        return fileService.uploadFile(USER_ID, FOLDER_ID, file, dir, baseVersion, null, conflictWith,
+                deviceId, deviceName);
+    }
+
+    protected static byte[] utf8(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
     }
 
     protected UploadResult upload(String dir, String name, String text, Integer baseVersion) {

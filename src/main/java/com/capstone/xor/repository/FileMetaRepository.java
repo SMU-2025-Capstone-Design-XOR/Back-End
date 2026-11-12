@@ -28,6 +28,9 @@ public interface FileMetaRepository extends JpaRepository<FileMeta, Long> {
     // 폴더 아이디로 그 폴더의 모든 파일 삭제
     void deleteAllBySyncFolderId(Long syncFolderId);
 
+    // 변경 목록: 폴더에서 changeSeq가 since보다 큰 파일들 (삭제 표시 포함, 일련번호 순)
+    List<FileMeta> findBySyncFolderIdAndChangeSeqGreaterThanOrderByChangeSeqAsc(Long syncFolderId, long changeSeq);
+
     // 폴더 + 상대 경로(파일명 포함)로 파일 식별
     Optional<FileMeta> findBySyncFolderIdAndRelativePath(Long syncFolderId, String relativePath);
 }

@@ -1,5 +1,6 @@
 package com.capstone.xor.controller;
 
+import com.capstone.xor.dto.ChangesResponse;
 import com.capstone.xor.dto.FileMetaDTO;
 import com.capstone.xor.dto.UploadResult;
 import com.capstone.xor.service.FileService;
@@ -65,6 +66,23 @@ public class FileController {
     private String truncate(String value, int maxLength) {
         if (value == null || value.isBlank()) return null;
         return value.length() > maxLength ? value.substring(0, maxLength) : value;
+    }
+
+    // 변경 목록: since 이후 바뀐 파일들의 현재 상태 (삭제 표시 포함)
+    // 응답: { cursor, changes: [FileChange] }. 다음 요청에는 받은 cursor를 since로 보낸다
+    @GetMapping("/users/{userId}/sync-folders/{folderId}/changes")
+    public ResponseEntity<ChangesResponse> getChanges(
+            @PathVariable Long userId,
+            @PathVariable Long folderId,
+            @RequestParam(value = "since", required = false, defaultValue = "0") long since,
+            Authentication authentication) {
+
+        Long authenticatedUserId = (Long) authentication.getDetails();
+        if (!userId.equals(authenticatedUserId)) {
+            throw new AccessDeniedException("접근 권한이 없습니다.");
+        }
+
+        return ResponseEntity.ok(fileService.getChanges(userId, folderId, since));
     }
 
     // 파일 다운로드 엔드포인트
