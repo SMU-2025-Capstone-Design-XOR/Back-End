@@ -157,7 +157,7 @@ public class FileService {
             if (existing.isEmpty()) {
                 // 서버에 없는 파일의 현재 버전은 0으로 본다
                 if (baseVersion != null && baseVersion != 0) {
-                    throw new ConflictException("서버에 없는 파일입니다. 새 파일로 다시 올려야 합니다: " + relativePath, null);
+                    throw new ConflictException("서버에 없는 파일입니다. 새 파일로 다시 올려야 합니다: " + relativePath, (FileChange) null);
                 }
                 if (conflictWith != null) {
                     throw new IllegalArgumentException("새 파일에는 conflictWith를 쓸 수 없습니다.");

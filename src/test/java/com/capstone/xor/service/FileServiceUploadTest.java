@@ -119,9 +119,9 @@ class FileServiceUploadTest extends InMemoryStorageTestBase {
         ConflictException e = assertThrows(ConflictException.class,
                 () -> upload("", "a.txt", LONG_TEXT + "기기 B의 수정\n", 1)); // B는 아직 v1 기준
 
-        assertNotNull(e.getCurrent());
-        assertEquals(2, e.getCurrent().getVersion());
-        assertEquals("a.txt", e.getCurrent().getRelativePath());
+        assertNotNull(e.getCurrentFile());
+        assertEquals(2, e.getCurrentFile().getVersion());
+        assertEquals("a.txt", e.getCurrentFile().getRelativePath());
         assertEquals(2, versions.size());
         assertEquals(2, folder.getChangeSeq());
 

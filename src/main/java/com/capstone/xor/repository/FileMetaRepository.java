@@ -12,9 +12,6 @@ import java.util.Optional;
 @Repository
 public interface FileMetaRepository extends JpaRepository<FileMeta, Long> {
 
-    // 특정 폴더의 모든 파일 조회 (삭제 표시된 파일 포함)
-    List<FileMeta> findBySyncFolderId(Long syncFolderId);
-
     // 폴더의 파일 목록: 삭제되지 않은 파일만, 경로순
     List<FileMeta> findBySyncFolderIdAndDeletedFalseOrderByRelativePathAsc(Long syncFolderId);
 

@@ -134,6 +134,47 @@ class DataModelTest {
     }
 
     @Test
+    void 폴더_이름은_사용자_안에서_유일하다() {
+        assertEquals(folder.getId(),
+                syncFolderRepository.findFirstByUserIdAndName(user.getId(), "보고서").orElseThrow().getId());
+        assertTrue(syncFolderRepository.findFirstByUserIdAndName(user.getId(), "없는 폴더").isEmpty());
+
+        SyncFolder sameName = new SyncFolder();
+        sameName.setUser(user);
+        sameName.setName("보고서");
+        sameName.setFolderPath("D:/다른 위치/보고서");
+        assertThrows(DataIntegrityViolationException.class, () -> syncFolderRepository.saveAndFlush(sameName));
+    }
+
+    @Test
+    void 변경_목록과_파일_목록_조회() {
+        FileMeta a = newFile(folder, "a.txt");
+        a.setChangeSeq(1);
+        FileMeta b = newFile(folder, "sub/b.txt");
+        b.setChangeSeq(3);
+        b.setDeleted(true);
+        FileMeta c = newFile(folder, "c.txt");
+        c.setChangeSeq(2);
+        fileMetaRepository.saveAllAndFlush(List.of(a, b, c));
+
+        // 변경 목록: since보다 큰 것만, 일련번호 순, 삭제 표시 포함
+        assertEquals(List.of("c.txt", "sub/b.txt"),
+                fileMetaRepository.findBySyncFolderIdAndChangeSeqGreaterThanOrderByChangeSeqAsc(folder.getId(), 1)
+                        .stream().map(FileMeta::getRelativePath).toList());
+        assertEquals(3, fileMetaRepository
+                .findBySyncFolderIdAndChangeSeqGreaterThanOrderByChangeSeqAsc(folder.getId(), 0).size());
+
+        // 파일 목록과 검색: 삭제된 파일 제외, 경로순
+        assertEquals(List.of("a.txt", "c.txt"),
+                fileMetaRepository.findBySyncFolderIdAndDeletedFalseOrderByRelativePathAsc(folder.getId())
+                        .stream().map(FileMeta::getRelativePath).toList());
+        assertEquals(List.of("a.txt", "c.txt"),
+                fileMetaRepository.searchByRelativePath(user.getId(), ".txt")
+                        .stream().map(FileMeta::getRelativePath).toList());
+        assertTrue(fileMetaRepository.searchByRelativePath(user.getId(), "sub").isEmpty());
+    }
+
+    @Test
     void 폴더_잠금_조회가_동작한다() {
         SyncFolder locked = syncFolderRepository.findByIdForUpdate(folder.getId()).orElseThrow();
         locked.setChangeSeq(locked.getChangeSeq() + 1);

@@ -1,22 +1,22 @@
 package com.capstone.xor.service;
-import com.amazonaws.services.s3.AmazonS3;
+
 import com.amazonaws.services.s3.model.AmazonS3Exception;
 import com.capstone.xor.dto.SyncFolderResponse;
-import com.capstone.xor.entity.FileMeta;
 import com.capstone.xor.entity.SyncFolder;
 import com.capstone.xor.entity.User;
+import com.capstone.xor.exception.ConflictException;
 import com.capstone.xor.repository.FileMetaRepository;
 import com.capstone.xor.repository.SyncFolderRepository;
 import com.capstone.xor.repository.UserRepository;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
-import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.test.util.ReflectionTestUtils;
 
+import java.text.Normalizer;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
@@ -24,7 +24,6 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -40,156 +39,134 @@ class SyncFolderServiceTest {
     private UserRepository userRepository;
 
     @Mock
-    private AmazonS3 amazonS3;
-
-    @Mock
     private FileService fileService;
 
     @InjectMocks
     private SyncFolderService syncFolderService;
 
-    private final String TEST_BUCKET_NAME = "test-bucket";
+    private static User user(long id) {
+        User user = new User();
+        user.setId(id);
+        return user;
+    }
 
-    @BeforeEach
-    void setUp() {
-        // bucketName 필드 설정 (ReflectionTestUtils를 사용하여 private 필드 설정)
-        ReflectionTestUtils.setField(syncFolderService, "bucketName", TEST_BUCKET_NAME);
+    private static SyncFolder folder(long id, User owner, String name, String folderPath) {
+        SyncFolder folder = new SyncFolder();
+        folder.setId(id);
+        folder.setUser(owner);
+        folder.setName(name);
+        folder.setFolderPath(folderPath);
+        folder.setCreatedAt(new Date());
+        return folder;
     }
 
     // 싱크 폴더 저장 테스트
     @Test
     void saveSyncFolder_shouldSaveAndReturnSyncFolder() {
-        //given : mock된 사용자와 폴더 데이터 설정
-        User mockUser = new User();
-        mockUser.setId(1L);
-        mockUser.setUsername("testuser");
-        mockUser.setEmail("test@test.com");
+        User mockUser = user(1L);
+        when(userRepository.findById(1L)).thenReturn(Optional.of(mockUser));
+        when(syncFolderRepository.save(any(SyncFolder.class))).thenAnswer(inv -> {
+            SyncFolder saved = inv.getArgument(0);
+            saved.setId(1L);
+            return saved;
+        });
 
-        SyncFolder mockSyncFolder = new SyncFolder();
-        mockSyncFolder.setId(1L);
-        mockSyncFolder.setUser(mockUser);
-        mockSyncFolder.setFolderPath("/home/user/sync-folder");
-        mockSyncFolder.setCreatedAt(new Date());
-
-        Mockito.when(userRepository.findById(1L)).thenReturn(Optional.of(mockUser));
-        Mockito.when(syncFolderRepository.save(any(SyncFolder.class))).thenReturn(mockSyncFolder);
-
-        //when: 서비스 계층 호출
         SyncFolderResponse savedSyncFolder = syncFolderService.saveSyncFolder(1L, "/home/user/sync-folder");
 
-        //then: 결과 검증
         assertNotNull(savedSyncFolder);
+        assertEquals(1L, savedSyncFolder.getId());
         assertEquals("/home/user/sync-folder", savedSyncFolder.getFolderPath());
         assertEquals(mockUser.getId(), savedSyncFolder.getUserId());
+        // 폴더 경로의 마지막 요소가 name으로 저장되고 응답에도 나온다
+        assertEquals("sync-folder", savedSyncFolder.getName());
+    }
 
-        // 폴더 경로의 마지막 요소가 name으로 저장된다
-        org.mockito.ArgumentCaptor<SyncFolder> captor = org.mockito.ArgumentCaptor.forClass(SyncFolder.class);
-        verify(syncFolderRepository).save(captor.capture());
-        assertEquals("sync-folder", captor.getValue().getName());
+    @Test
+    void 폴더_이름은_경로의_마지막_요소이고_NFC로_맞춘다() {
+        when(userRepository.findById(1L)).thenReturn(Optional.of(user(1L)));
+        when(syncFolderRepository.save(any(SyncFolder.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        assertEquals("보고서", syncFolderService.saveSyncFolder(1L, "C:\\Users\\me\\Documents\\보고서").getName());
+        assertEquals("보고서", syncFolderService.saveSyncFolder(1L, "/Users/me/보고서/").getName());
+
+        // macOS가 주는 자모 분리(NFD) 경로도 같은 이름이 된다
+        String nfdPath = Normalizer.normalize("/Users/me/보고서", Normalizer.Form.NFD);
+        ArgumentCaptor<String> nameCaptor = ArgumentCaptor.forClass(String.class);
+        assertEquals("보고서", syncFolderService.saveSyncFolder(1L, nfdPath).getName());
+        verify(syncFolderRepository, atLeastOnce()).findFirstByUserIdAndName(any(), nameCaptor.capture());
+        assertTrue(nameCaptor.getAllValues().stream().allMatch("보고서"::equals));
+    }
+
+    @Test
+    void 같은_이름의_폴더가_이미_있으면_409와_기존_폴더를_돌려준다() {
+        User mockUser = user(1L);
+        SyncFolder existing = folder(7L, mockUser, "보고서", "C:\\Users\\me\\Documents\\보고서");
+        when(userRepository.findById(1L)).thenReturn(Optional.of(mockUser));
+        when(syncFolderRepository.findFirstByUserIdAndName(1L, "보고서")).thenReturn(Optional.of(existing));
+
+        // 다른 기기가 다른 위치의 같은 이름 폴더를 등록하려는 경우
+        ConflictException e = assertThrows(ConflictException.class,
+                () -> syncFolderService.saveSyncFolder(1L, "/Users/me/Desktop/보고서"));
+
+        SyncFolderResponse current = assertInstanceOf(SyncFolderResponse.class, e.getCurrent());
+        assertEquals(7L, current.getId());
+        assertEquals("보고서", current.getName());
+        verify(syncFolderRepository, never()).save(any(SyncFolder.class));
+    }
+
+    @Test
+    void 경로가_비었거나_이름을_알_수_없으면_거부한다() {
+        assertThrows(IllegalArgumentException.class, () -> syncFolderService.saveSyncFolder(1L, null));
+        assertThrows(IllegalArgumentException.class, () -> syncFolderService.saveSyncFolder(1L, "  "));
+
+        when(userRepository.findById(1L)).thenReturn(Optional.of(user(1L)));
+        assertThrows(IllegalArgumentException.class, () -> syncFolderService.saveSyncFolder(1L, "/"));
+        verify(syncFolderRepository, never()).save(any(SyncFolder.class));
     }
 
     // 특정 유저의 모든 싱크 폴더 조회 테스트
     @Test
     void getFoldersByUser_ShouldReturnListOfFolders() {
-        // Given: Mock된 사용자와 폴더 데이터 설정
-        User mockUser = new User();
-        mockUser.setId(1L);
-        mockUser.setUsername("testuser");
+        User mockUser = user(1L);
+        List<SyncFolder> mockFolders = Arrays.asList(
+                folder(1L, mockUser, "sync-folder", "/home/user/sync-folder"),
+                folder(2L, mockUser, "documents", "/home/user/documents"));
 
-        SyncFolder folder1 = new SyncFolder();
-        folder1.setId(1L);
-        folder1.setUser(mockUser);
-        folder1.setFolderPath("/home/user/sync-folder");
+        when(userRepository.findById(1L)).thenReturn(Optional.of(mockUser));
+        when(syncFolderRepository.findByUser(mockUser)).thenReturn(mockFolders);
 
-        SyncFolder folder2 = new SyncFolder();
-        folder2.setId(2L);
-        folder2.setUser(mockUser);
-        folder2.setFolderPath("/home/user/documents");
-
-        List<SyncFolder> mockFolders = Arrays.asList(folder1, folder2);
-
-        Mockito.when(userRepository.findById(1L)).thenReturn(Optional.of(mockUser));
-        Mockito.when(syncFolderRepository.findByUser(mockUser)).thenReturn(mockFolders);
-
-        // When: 서비스 계층 호출
         List<SyncFolderResponse> folderDTOs = syncFolderService.getFoldersByUser(1L);
 
-        // Then: 결과 검증
-        assertNotNull(folderDTOs);
+        // 다른 기기는 이 목록의 id와 name으로 같은 폴더에 연결한다
         assertEquals(2, folderDTOs.size());
-
-        Mockito.verify(userRepository).findById(1L);
-        Mockito.verify(syncFolderRepository).findByUser(mockUser);
+        assertEquals(1L, folderDTOs.get(0).getId());
+        assertEquals("sync-folder", folderDTOs.get(0).getName());
+        assertEquals("documents", folderDTOs.get(1).getName());
     }
 
     @Test
     void deleteSyncFolder_ShouldDeleteFolderAndAllFiles() {
-        // Given: Mock된 사용자, 폴더, 파일 데이터 설정
-        User mockUser = new User();
-        mockUser.setId(1L);
+        SyncFolder mockSyncFolder = folder(10L, user(1L), "path", "/test/path");
+        when(syncFolderRepository.findByIdForUpdate(10L)).thenReturn(Optional.of(mockSyncFolder));
 
-        SyncFolder mockSyncFolder = new SyncFolder();
-        mockSyncFolder.setId(10L);
-        mockSyncFolder.setUser(mockUser);
-        mockSyncFolder.setFolderPath("/test/path");
-
-        // 폴더 내 파일 목록 Mock
-        FileMeta file1 = new FileMeta();
-        file1.setId(101L);
-        file1.setS3Key("users/1/sync-folders/10/file1.txt/latest/file1.txt");
-        file1.setOriginalName("file1.txt");
-
-        FileMeta file2 = new FileMeta();
-        file2.setId(102L);
-        file2.setS3Key("users/1/sync-folders/10/sub/file2.txt/latest/file2.txt");
-        file2.setOriginalName("file2.txt");
-
-        List<FileMeta> mockFiles = Arrays.asList(file1, file2);
-
-        // Mock 설정
-        when(syncFolderRepository.findById(10L)).thenReturn(Optional.of(mockSyncFolder));
-        when(fileMetaRepository.findBySyncFolderId(10L)).thenReturn(mockFiles);
-
-        // When: 서비스 계층 호출
         syncFolderService.deleteSyncFolder(1L, 10L);
 
-        // Then: 각 단계가 올바르게 호출되었는지 검증
-
-        // 1. S3에서 파일별 접두사(latest·versions 포함) 전체 삭제 검증
-        verify(fileService).deleteAllS3ObjectsWithPrefix("users/1/sync-folders/10/file1.txt/");
-        verify(fileService).deleteAllS3ObjectsWithPrefix("users/1/sync-folders/10/sub/file2.txt/");
-
-        // 2. DB에서 파일 메타데이터 삭제 검증
-        verify(fileMetaRepository).deleteAllBySyncFolderId(10L);
-
-        // 3. 폴더 삭제 검증
-        verify(syncFolderRepository).delete(eq(mockSyncFolder));
+        // S3는 폴더 접두사 아래를 통째로 지운다: 삭제 표시된 파일·버전 객체까지 포함된다.
+        // 끝의 '/' 덕분에 폴더 1이 폴더 10의 객체를 건드리지 않는다
+        InOrder order = inOrder(fileService, fileMetaRepository, syncFolderRepository);
+        order.verify(fileService).deleteAllS3ObjectsWithPrefix("users/1/sync-folders/10/");
+        order.verify(fileMetaRepository).deleteAllBySyncFolderId(10L);
+        order.verify(syncFolderRepository).delete(mockSyncFolder);
     }
 
     @Test
     void deleteSyncFolder_WhenS3DeleteFails_ShouldPropagateAndKeepDB() {
-        // Given: Mock된 사용자, 폴더, 파일 데이터 설정
-        User mockUser = new User();
-        mockUser.setId(1L);
-
-        SyncFolder mockSyncFolder = new SyncFolder();
-        mockSyncFolder.setId(10L);
-        mockSyncFolder.setUser(mockUser);
-        mockSyncFolder.setFolderPath("/test/path");
-
-        FileMeta file1 = new FileMeta();
-        file1.setId(101L);
-        file1.setS3Key("users/1/sync-folders/10/file1.txt/latest/file1.txt");
-        file1.setOriginalName("file1.txt");
-
-        when(syncFolderRepository.findById(10L)).thenReturn(Optional.of(mockSyncFolder));
-        when(fileMetaRepository.findBySyncFolderId(10L)).thenReturn(List.of(file1));
-
-        // S3 삭제 실패 시나리오
+        SyncFolder mockSyncFolder = folder(10L, user(1L), "path", "/test/path");
+        when(syncFolderRepository.findByIdForUpdate(10L)).thenReturn(Optional.of(mockSyncFolder));
         doThrow(new AmazonS3Exception("S3 삭제 실패"))
-                .when(fileService).deleteAllS3ObjectsWithPrefix("users/1/sync-folders/10/file1.txt/");
+                .when(fileService).deleteAllS3ObjectsWithPrefix("users/1/sync-folders/10/");
 
-        // When & Then: 예외가 그대로 전파되고(트랜잭션 롤백), DB 삭제는 수행되지 않는다
+        // 예외가 그대로 전파되고(트랜잭션 롤백), DB 삭제는 수행되지 않는다
         assertThrows(AmazonS3Exception.class, () -> syncFolderService.deleteSyncFolder(1L, 10L));
 
         verify(fileMetaRepository, never()).deleteAllBySyncFolderId(any());
@@ -198,43 +175,29 @@ class SyncFolderServiceTest {
 
     @Test
     void deleteSyncFolder_WithNonExistentFolder_ShouldThrowException() {
-        // Given: 존재하지 않는 폴더 ID
-        when(syncFolderRepository.findById(999L)).thenReturn(Optional.empty());
+        when(syncFolderRepository.findByIdForUpdate(999L)).thenReturn(Optional.empty());
 
-        // When & Then: 예외 발생 검증
         IllegalArgumentException exception = assertThrows(
                 IllegalArgumentException.class,
                 () -> syncFolderService.deleteSyncFolder(1L, 999L)
         );
 
         assertEquals("존재하지 않는 폴더 입니다.", exception.getMessage());
-
-        // S3 삭제나 DB 삭제가 호출되지 않아야 함
         verify(fileService, never()).deleteAllS3ObjectsWithPrefix(any());
         verify(fileMetaRepository, never()).deleteAllBySyncFolderId(any());
     }
 
     @Test
     void deleteSyncFolder_WithWrongUser_ShouldThrowException() {
-        // Given: 다른 사용자의 폴더
-        User mockUser = new User();
-        mockUser.setId(2L); // 다른 사용자 ID
+        SyncFolder othersFolder = folder(10L, user(2L), "path", "/test/path");
+        when(syncFolderRepository.findByIdForUpdate(10L)).thenReturn(Optional.of(othersFolder));
 
-        SyncFolder mockSyncFolder = new SyncFolder();
-        mockSyncFolder.setId(10L);
-        mockSyncFolder.setUser(mockUser);
-
-        when(syncFolderRepository.findById(10L)).thenReturn(Optional.of(mockSyncFolder));
-
-        // When & Then: 권한 없음 예외 발생 검증
         IllegalArgumentException exception = assertThrows(
                 IllegalArgumentException.class,
                 () -> syncFolderService.deleteSyncFolder(1L, 10L) // 사용자 ID 1로 요청
         );
 
         assertEquals("이 폴더는 해당 사용자의 싱크 폴더가 아닙니다.", exception.getMessage());
-
-        // S3 삭제나 DB 삭제가 호출되지 않아야 함
         verify(fileService, never()).deleteAllS3ObjectsWithPrefix(any());
         verify(fileMetaRepository, never()).deleteAllBySyncFolderId(any());
     }

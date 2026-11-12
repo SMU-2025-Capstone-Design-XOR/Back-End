@@ -14,7 +14,9 @@ import java.util.Optional;
 public interface SyncFolderRepository extends JpaRepository<SyncFolder, Long> {
 
     List<SyncFolder> findByUser(User user);
-    Boolean existsByUserIdAndFolderPath(Long userId, String folderPath);
+
+    // 사용자 안에서 같은 이름의 폴더 (MySQL 기본 콜레이션에서는 대소문자를 구분하지 않는다)
+    Optional<SyncFolder> findFirstByUserIdAndName(Long userId, String name);
 
     // 폴더 행에 쓰기 잠금을 걸고 조회한다.
     // 폴더 안의 모든 변경(업로드·삭제)은 이 잠금을 잡은 트랜잭션 안에서 changeSeq를 올린다.

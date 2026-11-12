@@ -81,8 +81,8 @@ class TombstoneDeleteTest extends InMemoryStorageTestBase {
         // 삭제하려는 기기는 아직 v1만 안다: 수정이 삭제를 이긴다
         ConflictException e = assertThrows(ConflictException.class, () -> delete(v1.getFileId(), 1));
 
-        assertEquals(2, e.getCurrent().getVersion());
-        assertFalse(e.getCurrent().isDeleted());
+        assertEquals(2, e.getCurrentFile().getVersion());
+        assertFalse(e.getCurrentFile().isDeleted());
         assertFalse(meta(v1.getFileId()).isDeleted());
         assertEquals(2, folder.getChangeSeq());
     }
@@ -175,8 +175,8 @@ class TombstoneDeleteTest extends InMemoryStorageTestBase {
         delete(v1.getFileId(), 2);
 
         ConflictException e = assertThrows(ConflictException.class, () -> upload("", "a.txt", TEXT + "x\n", 1));
-        assertTrue(e.getCurrent().isDeleted());
-        assertEquals(2, e.getCurrent().getVersion());
+        assertTrue(e.getCurrentFile().isDeleted());
+        assertEquals(2, e.getCurrentFile().getVersion());
     }
 
     @Test
