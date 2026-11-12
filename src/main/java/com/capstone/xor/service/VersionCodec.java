@@ -6,6 +6,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import name.fraser.neil.plaintext.diff_match_patch;
 import org.springframework.stereotype.Component;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -43,6 +47,12 @@ public class VersionCodec {
     public static final String OP_PATCH = "PATCH";
     public static final String OP_FULL = "FULL";
     public static final String OP_DELETE = "DELETE";
+    /** 바이너리 파트에서 달라진 바이트 구간만 담는다 (OOXML 번들 전용) */
+    public static final String OP_BYTES = "BYTES";
+    // 바이트 패치가 파트 크기의 1/4을 넘으면 쓰지 않고 통째로 담는다
+    private static final int SPARSE_MAX_FRACTION = 4;
+    // 다른 바이트 사이의 같은 바이트가 이 개수 미만이면 한 구간으로 묶는다
+    private static final int SPARSE_GAP = 16;
     public static final String MANIFEST_ENTRY = "manifest.json";
     public static final String CONTENT_TYPES_PART = "[Content_Types].xml";
 
@@ -166,7 +176,7 @@ public class VersionCodec {
             Map<String, ZipEntry> nextEntries = readPartEntries(nextZip);
             int index = 0;
 
-            // 새 본에 있는 파트: 추가 → FULL, 변경 → 텍스트면 PATCH / 아니면 FULL, 동일 → 기록하지 않음
+            // 새 본에 있는 파트: 추가 → FULL, 변경 → 텍스트면 PATCH와 FULL 중 작은 쪽 / 바이너리면 BYTES 또는 FULL, 동일 → 기록하지 않음
             for (Map.Entry<String, ZipEntry> e : nextEntries.entrySet()) {
                 String path = e.getKey();
                 byte[] nextBytes = readEntry(nextZip, e.getValue());
@@ -198,8 +208,15 @@ public class VersionCodec {
                         parts.add(new Part(path, OP_FULL, entry));
                     }
                 } else {
-                    writeEntry(zos, entry, nextBytes);
-                    parts.add(new Part(path, OP_FULL, entry));
+                    // 바이너리 파트: 길이가 같고 몇 바이트만 다르면 그 바이트만 담는다 (예: Word의 포함 글꼴)
+                    byte[] sparse = sparsePatch(prevBytes, nextBytes);
+                    if (sparse != null) {
+                        writeEntry(zos, entry, sparse);
+                        parts.add(new Part(path, OP_BYTES, entry));
+                    } else {
+                        writeEntry(zos, entry, nextBytes);
+                        parts.add(new Part(path, OP_FULL, entry));
+                    }
                 }
             }
 
@@ -219,6 +236,70 @@ public class VersionCodec {
     private String makePatch(String prevText, String nextText) {
         diff_match_patch dmp = new diff_match_patch();
         return dmp.patch_toText(dmp.patch_make(prevText, nextText));
+    }
+
+    /**
+     * 같은 자리끼리 비교해 다른 구간만 담은 바이트 패치를 만든다.
+     * 형식: [int 이전 길이] 다음에 ([int 위치][int 길이][바이트들])의 반복 (big-endian).
+     * 밀림(삽입·삭제)은 찾지 않는다. 길이가 다르거나 다른 구간이 많으면 null — 호출자는 통째로 담는다.
+     */
+    static byte[] sparsePatch(byte[] prev, byte[] next) {
+        if (prev.length != next.length) {
+            return null;
+        }
+        int n = next.length;
+        int limit = n / SPARSE_MAX_FRACTION;
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bos);
+        try {
+            out.writeInt(n);
+            int i = 0;
+            while (i < n) {
+                if (prev[i] == next[i]) {
+                    i++;
+                    continue;
+                }
+                // 다른 바이트가 SPARSE_GAP 이내로 이어지면 한 구간으로 묶는다 (구간마다 머리 8바이트가 붙으므로)
+                int start = i;
+                int end = i + 1;
+                for (int j = end; j < n && j - end < SPARSE_GAP; j++) {
+                    if (prev[j] != next[j]) {
+                        end = j + 1;
+                    }
+                }
+                out.writeInt(start);
+                out.writeInt(end - start);
+                out.write(next, start, end - start);
+                if (bos.size() > limit) {
+                    return null;
+                }
+                i = end;
+            }
+        } catch (IOException e) {
+            throw new CodecException("바이트 패치 생성 실패", e);
+        }
+        return bos.toByteArray();
+    }
+
+    /** 바이트 패치를 이전 파트에 적용한다. 이전 길이가 다르거나 구간이 범위를 벗어나면 예외. */
+    static byte[] applySparsePatch(byte[] base, byte[] patch, String partPath) {
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(patch))) {
+            if (in.readInt() != base.length) {
+                throw new CodecException("바이트 패치가 이전 본의 파트와 맞지 않습니다: " + partPath);
+            }
+            byte[] result = base.clone();
+            while (in.available() > 0) {
+                int offset = in.readInt();
+                int length = in.readInt();
+                if (offset < 0 || length <= 0 || (long) offset + length > result.length) {
+                    throw new CodecException("바이트 패치의 구간이 잘못되었습니다: " + partPath);
+                }
+                in.readFully(result, offset, length);
+            }
+            return result;
+        } catch (IOException e) {
+            throw new CodecException("바이트 패치 형식이 잘못되었습니다: " + partPath, e);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -316,7 +397,7 @@ public class VersionCodec {
             for (Part part : manifest.parts()) {
                 boolean inBase = baseEntries.containsKey(part.path());
                 switch (String.valueOf(part.op())) {
-                    case OP_PATCH -> {
+                    case OP_PATCH, OP_BYTES -> {
                         if (!inBase) throw new CodecException("패치할 파트가 이전 본에 없습니다: " + part.path());
                     }
                     case OP_DELETE -> {
@@ -340,6 +421,8 @@ public class VersionCodec {
                     content = readEntry(baseZip, baseEntries.get(path));
                 } else if (OP_FULL.equals(op.op())) {
                     content = readPayload(bundle, op);
+                } else if (OP_BYTES.equals(op.op())) {
+                    content = applySparsePatch(readEntry(baseZip, baseEntries.get(path)), readPayload(bundle, op), path);
                 } else {
                     String baseText = decodeStrictUtf8(readEntry(baseZip, baseEntries.get(path)));
                     if (baseText == null) {

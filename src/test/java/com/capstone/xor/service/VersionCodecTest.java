@@ -230,6 +230,98 @@ class VersionCodecTest {
         assertEquals(codec.contentHash(v2), codec.contentHash(out));
     }
 
+    /** 포함 글꼴을 흉내 낸 바이너리 (UTF-8로 해독되지 않는 값) */
+    private static byte[] fontLike(int size, long seed) {
+        byte[] bytes = new byte[size];
+        new Random(seed).nextBytes(bytes);
+        bytes[0] = (byte) 0xFF;
+        return bytes;
+    }
+
+    @Test
+    void OOXML_앞부분만_바뀐_바이너리_파트는_BYTES로_담긴다() throws IOException {
+        // Word는 저장할 때마다 포함 글꼴의 앞 32바이트를 바꾼다
+        byte[] font1 = fontLike(20_000, 1);
+        byte[] font2 = font1.clone();
+        for (int i = 0; i < 32; i++) font2[i] ^= 0x5A;
+        Map<String, byte[]> p1 = docxParts("<w:p/>");
+        p1.put("word/fonts/font1.odttf", font1);
+        Map<String, byte[]> p2 = docxParts("<w:p/>");
+        p2.put("word/fonts/font1.odttf", font2);
+        Path v1 = ooxml(p1);
+        Path v2 = ooxml(p2);
+
+        Path bundle = tmp.resolve("b.zip");
+        Manifest manifest = codec.buildBundle(v1, v2, "a.docx", 1, bundle);
+        assertEquals(List.of(new Part("word/fonts/font1.odttf", VersionCodec.OP_BYTES, "p/0")), manifest.parts());
+        // 이전 길이(4) + 구간 머리(8) + 32바이트
+        assertEquals(44, readParts(bundle).get("p/0").length);
+
+        Path out = tmp.resolve("out.docx");
+        codec.applyBundle(v1, bundle, out);
+        assertArrayEquals(font2, readParts(out).get("word/fonts/font1.odttf"));
+        assertEquals(codec.contentHash(v2), codec.contentHash(out));
+    }
+
+    @Test
+    void OOXML_떨어진_여러_곳이_바뀐_바이너리_파트도_BYTES로_복원된다() throws IOException {
+        byte[] a = fontLike(50_000, 2);
+        byte[] b = a.clone();
+        for (int pos : new int[]{0, 5, 40, 12_345, 12_350, 49_999}) b[pos] ^= 0x01;
+        Map<String, byte[]> p1 = docxParts("<w:p/>");
+        p1.put("word/media/data.bin", a);
+        Map<String, byte[]> p2 = docxParts("<w:p/>");
+        p2.put("word/media/data.bin", b);
+        Path v1 = ooxml(p1);
+
+        Path bundle = tmp.resolve("b.zip");
+        Manifest manifest = codec.buildBundle(v1, ooxml(p2), "a.docx", 1, bundle);
+        assertEquals(VersionCodec.OP_BYTES, manifest.parts().get(0).op());
+
+        Path out = tmp.resolve("out.docx");
+        codec.applyBundle(v1, bundle, out);
+        assertArrayEquals(b, readParts(out).get("word/media/data.bin"));
+    }
+
+    @Test
+    void OOXML_길이가_다르거나_많이_바뀐_바이너리_파트는_FULL() throws IOException {
+        byte[] a = fontLike(20_000, 3);
+        byte[] longer = Arrays.copyOf(a, a.length + 1);      // 길이가 다름 (밀림은 찾지 않는다)
+        byte[] different = fontLike(20_000, 4);               // 길이는 같지만 거의 전부 다름
+        for (byte[] next : List.of(longer, different)) {
+            Map<String, byte[]> p1 = docxParts("<w:p/>");
+            p1.put("word/fonts/font1.odttf", a);
+            Map<String, byte[]> p2 = docxParts("<w:p/>");
+            p2.put("word/fonts/font1.odttf", next);
+            Path v1 = ooxml(p1);
+
+            Path bundle = tmp.resolve("b" + (seq++) + ".zip");
+            Manifest manifest = codec.buildBundle(v1, ooxml(p2), "a.docx", 1, bundle);
+            assertEquals(VersionCodec.OP_FULL, manifest.parts().get(0).op());
+
+            Path out = tmp.resolve("o" + (seq++));
+            codec.applyBundle(v1, bundle, out);
+            assertArrayEquals(next, readParts(out).get("word/fonts/font1.odttf"));
+        }
+    }
+
+    @Test
+    void BYTES_번들을_길이가_다른_이전_본에_적용하면_예외() throws IOException {
+        byte[] font1 = fontLike(20_000, 5);
+        byte[] font2 = font1.clone();
+        font2[3] ^= 0x10;
+        Map<String, byte[]> p1 = docxParts("<w:p/>");
+        p1.put("word/fonts/font1.odttf", font1);
+        Map<String, byte[]> p2 = docxParts("<w:p/>");
+        p2.put("word/fonts/font1.odttf", font2);
+        Map<String, byte[]> other = docxParts("<w:p/>");
+        other.put("word/fonts/font1.odttf", fontLike(19_000, 6));
+
+        Path bundle = tmp.resolve("b.zip");
+        codec.buildBundle(ooxml(p1), ooxml(p2), "a.docx", 1, bundle);
+        assertThrows(CodecException.class, () -> codec.applyBundle(ooxml(other), bundle, tmp.resolve("out.docx")));
+    }
+
     @Test
     void OOXML_파트_추가() throws IOException {
         Map<String, byte[]> p1 = docxParts(paragraphs(60) + "<w:p>본문</w:p>");
