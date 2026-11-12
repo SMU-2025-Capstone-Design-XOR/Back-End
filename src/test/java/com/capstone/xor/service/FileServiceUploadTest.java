@@ -1,26 +1,11 @@
 package com.capstone.xor.service;
 
-import com.amazonaws.services.s3.AmazonS3;
 import com.capstone.xor.dto.UploadResult;
 import com.capstone.xor.dto.UploadStatus;
-import com.capstone.xor.entity.FileMeta;
 import com.capstone.xor.entity.FileVersion;
-import com.capstone.xor.entity.SyncFolder;
-import com.capstone.xor.entity.User;
 import com.capstone.xor.entity.VersionType;
 import com.capstone.xor.exception.ConflictException;
-import com.capstone.xor.repository.FileMetaRepository;
-import com.capstone.xor.repository.FileVersionRepository;
-import com.capstone.xor.repository.SyncFolderRepository;
-import com.capstone.xor.repository.UserRepository;
-import com.capstone.xor.util.FileUtil;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
-import org.mockito.junit.jupiter.MockitoSettings;
-import org.mockito.quality.Strictness;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.access.AccessDeniedException;
 
@@ -31,102 +16,12 @@ import java.nio.file.Path;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.*;
 
 /**
  * FileService.uploadFile의 흐름 테스트 (docs/design.md 2.3).
- * S3와 리포지토리는 메모리로 대체하고 VersionCodec은 실제 구현을 쓴다. DB·AWS 없이 돈다.
+ * 메모리 S3·리포지토리는 InMemoryStorageTestBase가 준비한다.
  */
-@ExtendWith(MockitoExtension.class)
-@MockitoSettings(strictness = Strictness.LENIENT)
-class FileServiceUploadTest {
-
-    private static final long USER_ID = 1L;
-    private static final long FOLDER_ID = 10L;
-    private static final String BASE = "users/1/sync-folders/10/";
-
-    @Mock private AmazonS3 amazonS3;
-    @Mock private SyncFolderRepository syncFolderRepository;
-    @Mock private FileMetaRepository fileMetaRepository;
-    @Mock private UserRepository userRepository;
-    @Mock private FileVersionRepository fileVersionRepository;
-    @Mock private FileUtil fileUtil;
-
-    private FileService fileService;
-
-    // 메모리 S3, 메모리 테이블
-    private final Map<String, byte[]> s3 = new HashMap<>();
-    private final List<FileMeta> files = new ArrayList<>();
-    private final List<FileVersion> versions = new ArrayList<>();
-    private final List<Path> workDirs = new ArrayList<>();
-    private SyncFolder folder;
-
-    @BeforeEach
-    void setUp() {
-        fileService = new FileService(amazonS3, syncFolderRepository, fileMetaRepository, userRepository,
-                fileVersionRepository, fileUtil, new VersionCodec());
-
-        User user = new User();
-        user.setId(USER_ID);
-        folder = new SyncFolder();
-        folder.setId(FOLDER_ID);
-        folder.setUser(user);
-        folder.setFolderPath("/test/path");
-
-        when(syncFolderRepository.findByIdForUpdate(FOLDER_ID)).thenReturn(Optional.of(folder));
-        when(userRepository.getReferenceById(USER_ID)).thenReturn(user);
-
-        when(fileMetaRepository.findBySyncFolderIdAndRelativePath(anyLong(), anyString())).thenAnswer(inv ->
-                files.stream().filter(f -> f.getRelativePath().equals(inv.getArgument(1))).findFirst());
-        when(fileMetaRepository.save(any(FileMeta.class))).thenAnswer(inv -> {
-            FileMeta f = inv.getArgument(0);
-            if (f.getId() == null) {
-                f.setId(100L + files.size());
-                files.add(f);
-            }
-            return f;
-        });
-        when(fileVersionRepository.save(any(FileVersion.class))).thenAnswer(inv -> {
-            versions.add(inv.getArgument(0));
-            return inv.getArgument(0);
-        });
-
-        when(fileUtil.createWorkDir()).thenAnswer(inv -> {
-            Path dir = Files.createTempDirectory("xor-test-");
-            workDirs.add(dir);
-            return dir;
-        });
-        doCallRealMethod().when(fileUtil).deleteWorkDir(any());
-        doCallRealMethod().when(fileUtil).deleteDirectoryRecursively(any());
-        doAnswer(inv -> s3.put(inv.getArgument(0), Files.readAllBytes(inv.getArgument(1))))
-                .when(fileUtil).uploadToS3(anyString(), any(Path.class), any());
-        doAnswer(inv -> s3.put(inv.getArgument(1), s3.get((String) inv.getArgument(0))))
-                .when(fileUtil).copyInS3(anyString(), anyString());
-        when(fileUtil.downloadFromS3(anyString(), any(Path.class))).thenAnswer(inv -> {
-            byte[] content = s3.get((String) inv.getArgument(0));
-            if (content == null) return false;
-            Files.write((Path) inv.getArgument(1), content);
-            return true;
-        });
-    }
-
-    private UploadResult upload(String dir, String name, byte[] content, Integer baseVersion) {
-        MockMultipartFile file = new MockMultipartFile("file", name, "application/octet-stream", content);
-        return fileService.uploadFile(USER_ID, FOLDER_ID, file, dir, baseVersion, null, null, "dev-1", "기기1");
-    }
-
-    private UploadResult upload(String dir, String name, String text, Integer baseVersion) {
-        return upload(dir, name, text.getBytes(StandardCharsets.UTF_8), baseVersion);
-    }
-
-    private FileVersion version(Long fileId, int number) {
-        return versions.stream()
-                .filter(v -> v.getFileMeta().getId().equals(fileId) && v.getVersionNumber() == number)
-                .findFirst().orElseThrow();
-    }
+class FileServiceUploadTest extends InMemoryStorageTestBase {
 
     private static final String LONG_TEXT = "첫째 줄입니다. 충분히 긴 본문이어야 diff가 전체본보다 작습니다.\n".repeat(40);
 

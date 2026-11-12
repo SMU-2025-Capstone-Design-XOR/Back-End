@@ -7,10 +7,10 @@ import com.capstone.xor.exception.ResourceNotFoundException;
 import com.capstone.xor.repository.FileMetaRepository;
 import com.capstone.xor.repository.FileVersionRepository;
 import com.capstone.xor.service.DiffService;
+import com.capstone.xor.util.FileUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
-import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -20,9 +20,11 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
 
 import java.io.File;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
 
 @RestController
@@ -33,6 +35,7 @@ public class FileVersionController {
     private final FileVersionRepository fileVersionRepository;
     private final DiffService diffService;
     private final FileMetaRepository fileMetaRepository;
+    private final FileUtil fileUtil;
 
     // 버전 목록: 버전 1개 = 1행
     @GetMapping("/versions")
@@ -62,17 +65,21 @@ public class FileVersionController {
 
         FileMeta fileMeta = loadOwnedFile(userId, folderId, fileMetaId, authentication);
 
-        File restored = diffService.restoreFileToVersion(fileMetaId, version);
+        DiffService.RestoredFile restored = diffService.restoreFileToVersion(fileMetaId, version);
 
-        ContentDisposition disposition = ContentDisposition.attachment()
-                .filename(fileMeta.getOriginalName(), StandardCharsets.UTF_8)
-                .build();
+        // 복원본은 요청 전용 임시 디렉터리에 있다. 요청 처리가 끝날 때(본문 전송 완료·전송 실패 모두) 지운다.
+        // 요청 범위 소멸 콜백은 응답 본문을 다 쓰고 스트림을 닫은 뒤에 실행된다
+        Path workDir = restored.workDir();
+        RequestContextHolder.currentRequestAttributes().registerDestructionCallback(
+                "xor.restoreWorkDir", () -> fileUtil.deleteWorkDir(workDir), RequestAttributes.SCOPE_REQUEST);
+
+        File restoredFile = restored.file().toFile();
         return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
+                .header(HttpHeaders.CONTENT_DISPOSITION, FileUtil.attachmentDisposition(fileMeta.getOriginalName()))
                 .header("X-File-Version", String.valueOf(version))
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .contentLength(restored.length())
-                .body(new FileSystemResource(restored));
+                .contentLength(restoredFile.length())
+                .body(new FileSystemResource(restoredFile));
     }
 
     /**

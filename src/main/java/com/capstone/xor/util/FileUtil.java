@@ -13,6 +13,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 
 @Component
@@ -39,6 +41,20 @@ public class FileUtil {
         if (dir != null) {
             deleteDirectoryRecursively(dir.toFile());
         }
+    }
+
+    /**
+     * 다운로드 응답의 Content-Disposition 값을 만든다 (RFC 6266 / RFC 5987).
+     * 한글·공백·+ % # & 등이 그대로 살아남도록 파일명을 UTF-8 퍼센트 인코딩해 filename*에 싣는다.
+     * filename*을 모르는 클라이언트를 위한 filename에도 같은 인코딩 값을 넣는다(최신본 다운로드와 같은 형식).
+     * 어느 쪽을 읽든 decodeURIComponent 한 번이면 원래 이름이 나온다.
+     */
+    public static String attachmentDisposition(String fileName) {
+        // URLEncoder는 폼 인코딩이라 공백을 +로, *를 그대로 둔다. RFC 5987의 attr-char에 맞게 고친다
+        String encoded = URLEncoder.encode(fileName, StandardCharsets.UTF_8)
+                .replace("+", "%20")
+                .replace("*", "%2A");
+        return "attachment; filename=\"" + encoded + "\"; filename*=UTF-8''" + encoded;
     }
 
     // 로컬 파일을 S3에 업로드

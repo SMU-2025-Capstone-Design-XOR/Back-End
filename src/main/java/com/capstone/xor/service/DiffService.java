@@ -8,7 +8,6 @@ import com.capstone.xor.util.FileUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -18,8 +17,6 @@ import java.util.List;
 /**
  * 버전 복원: 가장 가까운 스냅샷 찾기 → DIFF 번들을 순서대로 적용 → 해시 검증.
  * 판정·diff·번들 처리는 VersionCodec이 맡는다.
- *
- * TODO(4단계 BE 복원): 응답 후 임시 파일 정리, 종단 테스트(T16~T24)
  */
 @Service
 @RequiredArgsConstructor
@@ -30,10 +27,18 @@ public class DiffService {
     private final VersionCodec versionCodec;
 
     /**
+     * 복원 결과. file은 요청 전용 임시 디렉터리 workDir 안에 있다.
+     * 호출자는 응답을 다 보낸 뒤 workDir을 지워야 한다 (FileUtil.deleteWorkDir).
+     */
+    public record RestoredFile(Path file, Path workDir) {
+    }
+
+    /**
      * 파일을 대상 버전으로 복원해 임시 파일로 돌려준다.
      * 복원 결과의 해시가 저장 당시와 다르면 파일을 돌려주지 않고 예외를 던진다.
+     * 실패하면 임시 디렉터리는 여기서 지운다. 성공했을 때의 정리는 호출자 몫이다.
      */
-    public File restoreFileToVersion(Long fileMetaId, int targetVersion) {
+    public RestoredFile restoreFileToVersion(Long fileMetaId, int targetVersion) {
         List<FileVersion> versions = fileVersionRepository
                 .findByFileMeta_IdAndVersionNumberLessThanEqualOrderByVersionNumberAsc(fileMetaId, targetVersion);
         if (versions.isEmpty() || versions.get(versions.size() - 1).getVersionNumber() != targetVersion) {
@@ -80,7 +85,7 @@ public class DiffService {
             }
 
             verify(versions.get(versions.size() - 1), current);
-            return current.toFile();
+            return new RestoredFile(current, workDir);
         } catch (IOException e) {
             fileUtil.deleteWorkDir(workDir);
             throw new UncheckedIOException("버전 " + targetVersion + " 복원 중 파일 오류", e);
