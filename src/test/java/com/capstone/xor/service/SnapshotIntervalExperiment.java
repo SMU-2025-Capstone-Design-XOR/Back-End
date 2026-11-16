@@ -79,17 +79,26 @@ class SnapshotIntervalExperiment extends InMemoryStorageTestBase {
                     sizes[i] = Files.size(series.files().get(i));
                 }
                 Path[] bundles = buildBundles(series, scratch.resolve(series.name()));
+                // 스냅샷으로 저장할 때의 객체: 일반 텍스트 파일은 gzip(작아질 때만), 그 밖에는 원본. packed[i]가 null이면 원본 그대로
+                Path[] packed = new Path[sizes.length];
+                long[] snapSizes = new long[sizes.length];
+                for (int i = 0; i < sizes.length; i++) {
+                    Path file = series.files().get(i);
+                    packed[i] = codec.gzipSnapshotIfSmaller(file, codec.classify(file, series.fileName()),
+                            scratch.resolve(series.name()).resolve("s" + i + ".gz"));
+                    snapSizes[i] = packed[i] == null ? sizes[i] : Files.size(packed[i]);
+                }
 
                 for (int k : INTERVALS) {
                     List<Stored> service = runService(series, k);
                     Timing serviceTiming = timeServiceRestores(series);
-                    List<Stored> simOn = simulate(series, sizes, bundles, k, true);
-                    List<Stored> simOff = simulate(series, sizes, bundles, k, false);
+                    List<Stored> simOn = simulate(series, sizes, snapSizes, bundles, k, true);
+                    List<Stored> simOff = simulate(series, sizes, snapSizes, bundles, k, false);
                     boolean same = service.equals(simOn);
 
                     writeRow(out, series, k, "on", "service", sizes, service, serviceTiming, String.valueOf(same));
-                    writeRow(out, series, k, "on", "sim", sizes, simOn, timeSimRestores(series, bundles, simOn, scratch), "");
-                    writeRow(out, series, k, "off", "sim", sizes, simOff, timeSimRestores(series, bundles, simOff, scratch), "");
+                    writeRow(out, series, k, "on", "sim", sizes, simOn, timeSimRestores(series, bundles, packed, simOn, scratch), "");
+                    writeRow(out, series, k, "off", "sim", sizes, simOff, timeSimRestores(series, bundles, packed, simOff, scratch), "");
                     out.flush();
                 }
             }
@@ -201,7 +210,7 @@ class SnapshotIntervalExperiment extends InMemoryStorageTestBase {
     }
 
     // FileService.uploadFile의 저장 방식 결정을 그대로 따라 한다 (docs/design.md 2.4)
-    private List<Stored> simulate(Series series, long[] sizes, Path[] bundles, int k, boolean rule2) throws IOException {
+    private List<Stored> simulate(Series series, long[] sizes, long[] snapSizes, Path[] bundles, int k, boolean rule2) throws IOException {
         List<Stored> result = new ArrayList<>();
         int chainCount = 0;
         long chainBytes = 0;
@@ -216,7 +225,7 @@ class SnapshotIntervalExperiment extends InMemoryStorageTestBase {
             if (snapshot) {
                 chainCount = 0;
                 chainBytes = 0;
-                result.add(new Stored(true, sizes[i]));
+                result.add(new Stored(true, snapSizes[i]));
             } else {
                 chainCount++;
                 chainBytes += bundleSize;
@@ -227,7 +236,7 @@ class SnapshotIntervalExperiment extends InMemoryStorageTestBase {
     }
 
     // DiffService.restoreFileToVersion과 같은 일을 한다: 가장 가까운 스냅샷 복사 → 번들 차례로 적용 → 해시 검증
-    private Timing timeSimRestores(Series series, Path[] bundles, List<Stored> stored, Path scratch) throws IOException {
+    private Timing timeSimRestores(Series series, Path[] bundles, Path[] packed, List<Stored> stored, Path scratch) throws IOException {
         Path work = scratch.resolve("restore");
         Files.createDirectories(work);
         List<Double> perVersion = new ArrayList<>();
@@ -240,7 +249,11 @@ class SnapshotIntervalExperiment extends InMemoryStorageTestBase {
             for (int r = 0; r < reps; r++) {
                 long started = System.nanoTime();
                 Path current = work.resolve("cur");
-                Files.copy(series.files().get(start), current, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                if (packed[start] != null) {
+                    codec.gunzipSnapshot(packed[start], current);
+                } else {
+                    Files.copy(series.files().get(start), current, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
                 for (int i = start + 1; i <= target; i++) {
                     Path next = work.resolve("next");
                     codec.applyBundle(current, bundles[i], next);
