@@ -13,7 +13,7 @@ if (!DIR) { console.error('사용법: node experiments/summarize.mjs <원자료 
 function readCsv(name) {
   const file = path.join(DIR, name);
   if (!fs.existsSync(file)) return null;
-  const lines = fs.readFileSync(file, 'utf8').replace(/^﻿/, '').split('\n').filter(Boolean);
+  const lines = fs.readFileSync(file, 'utf8').replace(/^﻿/, '').split(/\r?\n/).filter(Boolean);
   const split = (line) => {
     const out = []; let cur = ''; let quoted = false;
     for (let i = 0; i < line.length; i++) {
@@ -106,7 +106,7 @@ const kRows = readCsv('k-tradeoff.csv');
 if (kRows) {
   const K_ORDER = ['1', '3', '5', '10', '20', '0'];
   const kName = (k) => (k === '0' ? '끔' : k);
-  const mismatch = kRows.filter((r) => r.source === 'service' && r.sim_matches_service !== 'true');
+  const mismatch = kRows.filter((r) => r.source === 'service' && String(r.sim_matches_service).trim() !== 'true');
   out.push('\n## 표 7. 스냅샷 주기 K의 절충 (오프라인 하네스, 유형 묶음별 합계)\n');
   out.push(`복원 시간은 메모리 저장소 기준(네트워크·S3 없음)이며, 계열별 "버전 평균"의 평균과 "버전 최대"의 최대다. 모의 계산과 실제 서비스의 버전별 방식·크기 대조: ${kRows.filter((r) => r.source === 'service').length}건 중 불일치 ${mismatch.length}건.\n`);
   const variants = [['service', 'on', '규칙 2 켬(실제 서비스)'], ['sim', 'on', '규칙 2 켬(모의)'], ['sim', 'off', '규칙 2 끔(모의)']];
