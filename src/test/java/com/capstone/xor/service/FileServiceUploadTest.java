@@ -23,7 +23,7 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class FileServiceUploadTest extends InMemoryStorageTestBase {
 
-    private static final String LONG_TEXT = "첫째 줄입니다. 충분히 긴 본문이어야 diff가 전체본보다 작습니다.\n".repeat(40);
+    private static final String LONG_TEXT = randomText(13, 40);
 
     @Test
     void 새_파일은_v1_SNAPSHOT으로_저장된다() {

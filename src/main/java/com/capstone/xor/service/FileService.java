@@ -153,6 +153,9 @@ public class FileService {
             int newVersion;
             UploadStatus status;
             Path bundle = null; // null이면 SNAPSHOT
+            VersionCodec.ContentKind kind = null;
+            Path packed = null;          // 스냅샷으로 저장할 때 올릴 gzip 파일 (일반 텍스트 파일이고 작아질 때만)
+            boolean packedTried = false;
 
             if (existing.isEmpty()) {
                 // 서버에 없는 파일의 현재 버전은 0으로 본다
@@ -200,12 +203,20 @@ public class FileService {
                 // 충돌을 거친 버전(conflictWith)도 같은 규칙을 따른다
                 DiffChain chain = diffChainSinceLastSnapshot(fileMeta);
                 if (!shouldForceSnapshot(fileMeta, chain)) {
-                    bundle = tryBuildVerifiedBundle(fileMeta, newFile, hash, size, workDir, chain.storedBytes());
+                    // 규칙 2의 비교 대상은 "이 버전을 스냅샷으로 저장했을 때 실제로 드는 크기"다.
+                    // 일반 텍스트 파일은 gzip한 크기, 그 밖에는 원본 크기
+                    kind = versionCodec.classify(newFile, fileName);
+                    packed = versionCodec.gzipSnapshotIfSmaller(newFile, kind, workDir.resolve("snapshot.gz"));
+                    packedTried = true;
+                    long snapshotSize = packed != null ? Files.size(packed) : size;
+                    bundle = tryBuildVerifiedBundle(fileMeta, newFile, hash, snapshotSize, workDir, chain.storedBytes());
                 }
             }
 
             // OOXML이면 파트 단위 해시도 남긴다 (DIFF 버전의 복원 검증에 쓴다)
-            VersionCodec.ContentKind kind = versionCodec.classify(newFile, fileName);
+            if (kind == null) {
+                kind = versionCodec.classify(newFile, fileName);
+            }
             String contentHash = kind == VersionCodec.ContentKind.OOXML ? versionCodec.contentHash(newFile) : null;
 
             // S3: 버전 객체 → latest 교체. DB 커밋은 맨 마지막이다.
@@ -225,7 +236,9 @@ public class FileService {
                 type = VersionType.SNAPSHOT;
                 // 일반 텍스트 파일의 스냅샷은 gzip으로 저장한다(작아질 때만).
                 // latest는 다운로드와 diff의 기준이라 압축하지 않는다
-                Path packed = versionCodec.gzipSnapshotIfSmaller(newFile, kind, workDir.resolve("snapshot.gz"));
+                if (!packedTried) {
+                    packed = versionCodec.gzipSnapshotIfSmaller(newFile, kind, workDir.resolve("snapshot.gz"));
+                }
                 if (packed != null) {
                     versionKey = versionsPrefix + VersionCodec.SNAPSHOT_GZIP_SUFFIX;
                     storedSize = Files.size(packed);
@@ -323,11 +336,12 @@ public class FileService {
      * 다음 중 하나라도 해당하면 null(= SNAPSHOT으로 저장):
      * latest가 없거나 DB의 해시와 다름, diff 대상이 아님(바이너리·유형 불일치),
      * 번들을 이전 본에 적용한 결과가 새 본과 다름,
-     * 마지막 스냅샷 이후 DIFF의 저장 크기 합 + 이번 번들 크기가 원본 크기 이상(스냅샷 규칙 2).
+     * 마지막 스냅샷 이후 DIFF의 저장 크기 합 + 이번 번들 크기가 스냅샷으로 저장할 때의 크기 이상(스냅샷 규칙 2).
      *
+     * @param snapshotSize     이 버전을 스냅샷으로 저장하면 드는 크기 (일반 텍스트 파일은 gzip한 크기, 그 밖에는 원본 크기)
      * @param chainStoredBytes 마지막 스냅샷 이후 쌓인 DIFF의 storedSize 합
      */
-    private Path tryBuildVerifiedBundle(FileMeta fileMeta, Path newFile, String newHash, long newSize, Path workDir,
+    private Path tryBuildVerifiedBundle(FileMeta fileMeta, Path newFile, String newHash, long snapshotSize, Path workDir,
                                         long chainStoredBytes) {
         String fileName = fileMeta.getOriginalName();
         try {
@@ -361,11 +375,11 @@ public class FileService {
             }
 
             // 스냅샷 규칙 2: diff는 최적화일 뿐이다. 마지막 스냅샷 이후 쌓인 DIFF와 이번 번들을 합쳐
-            // 전체본 하나보다 작지 않으면 전체본으로 저장해 체인을 새로 시작한다 (체인이 비어 있으면 "번들 >= 원본")
+            // 스냅샷 하나(실제 저장 크기)보다 작지 않으면 스냅샷으로 저장해 체인을 새로 시작한다 (체인이 비어 있으면 "번들 >= 스냅샷")
             long bundleSize = Files.size(bundle);
-            if (chainStoredBytes + bundleSize >= newSize) {
-                System.out.printf("[업로드] 누적 diff 크기(%d + %d바이트)가 원본(%d바이트) 이상이라 SNAPSHOT으로 저장: %s%n",
-                        chainStoredBytes, bundleSize, newSize, fileMeta.getRelativePath());
+            if (chainStoredBytes + bundleSize >= snapshotSize) {
+                System.out.printf("[업로드] 누적 diff 크기(%d + %d바이트)가 스냅샷 크기(%d바이트) 이상이라 SNAPSHOT으로 저장: %s%n",
+                        chainStoredBytes, bundleSize, snapshotSize, fileMeta.getRelativePath());
                 return null;
             }
             return bundle;

@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.*;
 class SnapshotGzipTest extends InMemoryStorageTestBase {
 
     private static final String LINE = "스냅샷 압축 테스트용 본문입니다. 같은 줄이 반복되므로 gzip으로 잘 줄어듭니다.\n";
+    // 압축이 덜 되는 본문: 작은 수정이 DIFF로 남는다
+    private static final String BODY = randomText(22, 50);
 
 
     private byte[] restore(Long fileId, int version) throws Exception {
@@ -119,7 +121,7 @@ class SnapshotGzipTest extends InMemoryStorageTestBase {
     @Test
     void 압축된_스냅샷_뒤의_DIFF_체인과_다음_스냅샷이_모두_복원된다() throws Exception {
         List<byte[]> contents = new ArrayList<>();
-        StringBuilder text = new StringBuilder(LINE.repeat(60));
+        StringBuilder text = new StringBuilder(randomText(21, 60));
         for (int v = 1; v <= 7; v++) {
             text.append(v).append("번째 수정\n");
             contents.add(utf8(text.toString()));
@@ -145,12 +147,12 @@ class SnapshotGzipTest extends InMemoryStorageTestBase {
 
     @Test
     void 되살린_파일과_충돌_버전의_스냅샷도_같은_방식으로_저장된다() throws Exception {
-        byte[] first = utf8(LINE.repeat(50));
+        byte[] first = utf8(BODY);
         UploadResult v1 = upload("", "a.txt", first, 0);
         fileService.deleteFile(USER_ID, FOLDER_ID, v1.getFileId(), 1, "dev-1");
 
         // 삭제된 경로에 다시 올리면 같은 파일의 v2가 스냅샷으로 저장된다
-        byte[] revived = utf8(LINE.repeat(50) + "되살림\n");
+        byte[] revived = utf8(BODY + "되살림\n");
         upload("", "a.txt", revived, 0);
         FileVersion v2 = version(v1.getFileId(), 2);
         assertEquals(VersionType.SNAPSHOT, v2.getType());
@@ -159,12 +161,12 @@ class SnapshotGzipTest extends InMemoryStorageTestBase {
 
         // 충돌을 거친 버전이 주기 스냅샷 자리에 오면 압축된 스냅샷이 된다
         setSnapshotInterval(2);
-        byte[] merged = utf8(LINE.repeat(50) + "되살림\n충돌 뒤 올림\n");
+        byte[] merged = utf8(BODY + "되살림\n충돌 뒤 올림\n");
         uploadAs("dev-2", "기기2", "", "a.txt", merged, 2, 2);
         FileVersion v3 = version(v1.getFileId(), 3);
         assertEquals(2, v3.getConflictWith());
         assertEquals(VersionType.DIFF, v3.getType());
-        byte[] again = utf8(LINE.repeat(50) + "되살림\n충돌 뒤 올림\n한 번 더\n");
+        byte[] again = utf8(BODY + "되살림\n충돌 뒤 올림\n한 번 더\n");
         uploadAs("dev-1", "기기1", "", "a.txt", again, 3, 3);
         FileVersion v4 = version(v1.getFileId(), 4);
         assertEquals(VersionType.SNAPSHOT, v4.getType());
@@ -188,4 +190,103 @@ class SnapshotGzipTest extends InMemoryStorageTestBase {
         assertThrows(IllegalStateException.class, () -> diffService.restoreFileToVersion(result.getFileId(), 1));
     }
 
+    // ---------- 누적 크기 규칙의 비교 대상은 스냅샷의 실제 저장 크기 ----------
+
+    @Test
+    void 변경분이_원본보다_작아도_gzip_스냅샷보다_작지_않으면_스냅샷으로_저장된다() throws Exception {
+        // 같은 줄이 반복되는 본문은 gzip 스냅샷이 수백 바이트다. 한 줄을 덧붙인 변경분 묶음(zip)은
+        // 원본(약 9KB)보다는 훨씬 작지만 gzip 스냅샷보다는 크다
+        byte[] first = utf8(LINE.repeat(80));
+        byte[] second = utf8(LINE.repeat(80) + "한 줄 추가\n");
+        UploadResult v1 = upload("", "a.txt", first, 0);
+        upload("", "a.txt", second, 1);
+
+        FileVersion row = version(v1.getFileId(), 2);
+        assertEquals(VersionType.SNAPSHOT, row.getType());
+        assertTrue(row.getS3Key().endsWith("/versions/v2.full.gz"));
+        assertTrue(row.getStoredSize() < row.getOriginalSize() / 10);
+        assertArrayEquals(first, restore(v1.getFileId(), 1));
+        assertArrayEquals(second, restore(v1.getFileId(), 2));
+    }
+
+    @Test
+    void 변경분이_gzip_스냅샷보다_작으면_변경분으로_저장된다() throws Exception {
+        String base = randomText(31, 60);
+        UploadResult v1 = upload("", "a.txt", utf8(base), 0);
+        upload("", "a.txt", utf8(base + "한 줄 추가\n"), 1);
+
+        FileVersion snapshot = version(v1.getFileId(), 1);
+        FileVersion row = version(v1.getFileId(), 2);
+        assertEquals(VersionType.DIFF, row.getType());
+        assertTrue(row.getStoredSize() < snapshot.getStoredSize());
+        assertArrayEquals(utf8(base + "한 줄 추가\n"), restore(v1.getFileId(), 2));
+    }
+
+    @Test
+    void 쌓인_변경분의_합이_gzip_스냅샷_크기에_이르면_스냅샷으로_바뀐다() throws Exception {
+        setSnapshotInterval(0); // 주기 규칙을 꺼서 누적 크기 규칙만 본다
+        StringBuilder text = new StringBuilder(randomText(32, 30));
+        List<byte[]> contents = new ArrayList<>();
+        contents.add(utf8(text.toString()));
+        UploadResult v1 = upload("", "a.txt", contents.get(0), 0);
+        Long id = v1.getFileId();
+
+        int snapshotAt = -1;
+        for (int v = 2; v <= 30 && snapshotAt < 0; v++) {
+            text.append(randomText(100 + v, 2));
+            contents.add(utf8(text.toString()));
+            upload("", "a.txt", contents.get(v - 1), v - 1);
+            FileVersion row = version(id, v);
+            if (row.getType() == VersionType.SNAPSHOT) {
+                snapshotAt = v;
+                // 이 시점의 원본은 쌓인 변경분보다 훨씬 크다: 예전 기준(원본 크기)이었다면 아직 변경분이었다
+                long chain = 0;
+                for (int i = 2; i < v; i++) {
+                    chain += version(id, i).getStoredSize();
+                }
+                assertTrue(chain < row.getOriginalSize(), "누적 " + chain + " / 원본 " + row.getOriginalSize());
+                assertTrue(row.getS3Key().endsWith(".full.gz"));
+            } else {
+                // 변경분으로 남았다면 누적 합이 그 버전의 gzip 크기보다 작다
+                long chain = 0;
+                for (int i = 2; i <= v; i++) {
+                    chain += version(id, i).getStoredSize();
+                }
+                assertTrue(chain < gzip(contents.get(v - 1)).length, "v" + v);
+            }
+        }
+        assertTrue(snapshotAt > 2, "변경분이 몇 개 쌓인 뒤 스냅샷이 되어야 한다: " + snapshotAt);
+        for (int v = 1; v <= contents.size(); v++) {
+            assertArrayEquals(contents.get(v - 1), restore(id, v), "v" + v);
+        }
+    }
+
+    @Test
+    void 바이너리와_문서_파일의_비교_대상은_그대로_원본_크기다() {
+        // 문서 파일: 작은 수정은 변경분으로 남는다 (스냅샷이 압축되지 않으므로 기준이 원본 크기)
+        VersionCodec codec = new VersionCodec();
+        try {
+            Path dir = Files.createTempDirectory("xor-test-gzip-");
+            workDirs.add(dir);
+            byte[][] docs = new byte[2][];
+            for (int n = 0; n < 2; n++) {
+                Map<String, byte[]> parts = new LinkedHashMap<>();
+                parts.put("[Content_Types].xml", utf8("<?xml version=\"1.0\"?><Types/>"));
+                parts.put("_rels/.rels", utf8("<?xml version=\"1.0\"?><Relationships/>"));
+                parts.put("word/document.xml", utf8("<?xml version=\"1.0\"?><w:document><w:body>"
+                        + randomText(33, 80).replace("\n", "</w:p><w:p>") + (n == 1 ? "<w:p>추가</w:p>" : "")
+                        + "</w:body></w:document>"));
+                Path docx = dir.resolve("d" + n + ".docx");
+                codec.writeZip(docx, parts);
+                docs[n] = Files.readAllBytes(docx);
+            }
+            UploadResult v1 = upload("", "a.docx", docs[0], 0);
+            upload("", "a.docx", docs[1], 1);
+            assertEquals(VersionType.SNAPSHOT, version(v1.getFileId(), 1).getType());
+            assertTrue(version(v1.getFileId(), 1).getS3Key().endsWith("/versions/v1.full"));
+            assertEquals(VersionType.DIFF, version(v1.getFileId(), 2).getType());
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
 }

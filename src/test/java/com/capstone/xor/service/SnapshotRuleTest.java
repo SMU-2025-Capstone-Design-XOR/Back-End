@@ -30,7 +30,8 @@ import static org.mockito.Mockito.mock;
 /**
  * 스냅샷 규칙 테스트 (docs/design.md 2.4).
  *   규칙 1: 마지막 스냅샷 이후 DIFF가 K-1개 쌓이면 SNAPSHOT (K = xor.snapshot.interval)
- *   규칙 2: 마지막 스냅샷 이후 DIFF의 storedSize 합 + 이번 번들 크기 >= 이번 원본 크기면 SNAPSHOT
+ *   규칙 2: 마지막 스냅샷 이후 DIFF의 storedSize 합 + 이번 번들 크기 >= 이 버전을 스냅샷으로 저장할 때의 크기면 SNAPSHOT
+ *           (스냅샷 크기 = 일반 텍스트 파일은 gzip한 크기, 그 밖에는 원본 크기)
  */
 class SnapshotRuleTest extends InMemoryStorageTestBase {
 
@@ -39,7 +40,7 @@ class SnapshotRuleTest extends InMemoryStorageTestBase {
     // 한 줄씩 덧붙이는 작은 수정으로 n개 버전을 올린다 (index 0 = v1)
     private List<byte[]> uploadSmallEdits(String name, int count) {
         List<byte[]> contents = new ArrayList<>();
-        StringBuilder text = new StringBuilder(LINE.repeat(200));
+        StringBuilder text = new StringBuilder(randomText(11, 200));
         for (int v = 1; v <= count; v++) {
             text.append(v).append("번째 수정\n");
             byte[] content = text.toString().getBytes(StandardCharsets.UTF_8);
@@ -175,7 +176,7 @@ class SnapshotRuleTest extends InMemoryStorageTestBase {
 
     @Test
     void 충돌을_거친_버전도_일반_규칙을_따른다() {
-        String base = LINE.repeat(200);
+        String base = randomText(14, 200);
         UploadResult v1 = upload("", "a.txt", base, 0);
         upload("", "a.txt", base + "기기 A의 수정\n", 1);
 

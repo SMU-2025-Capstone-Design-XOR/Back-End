@@ -26,7 +26,7 @@ class DiffServiceRestoreTest extends InMemoryStorageTestBase {
     // 매 버전마다 한 줄씩 덧붙인 텍스트 n개를 올리고 내용 목록을 돌려준다 (index 0 = v1)
     private List<byte[]> uploadTextVersions(String name, int count) {
         List<byte[]> contents = new ArrayList<>();
-        StringBuilder text = new StringBuilder(LINE.repeat(60));
+        StringBuilder text = new StringBuilder(randomText(12, 60));
         for (int v = 1; v <= count; v++) {
             text.append(v).append("번째 수정\n");
             byte[] content = text.toString().getBytes(StandardCharsets.UTF_8);
@@ -130,7 +130,7 @@ class DiffServiceRestoreTest extends InMemoryStorageTestBase {
     @Test
     void 다른_내용의_번들로_바뀌었으면_해시_불일치로_실패한다() throws Exception {
         // 같은 v1에서 갈라진 두 파일. b의 v2 번들은 a의 v1에도 적용은 되지만 결과가 a의 v2와 다르다
-        String base = LINE.repeat(60);
+        String base = randomText(15, 60);
         UploadResult a = upload("", "a.txt", base, 0);
         upload("", "a.txt", base + "a의 수정\n", 1);
         UploadResult b = upload("", "b.txt", base, 0);

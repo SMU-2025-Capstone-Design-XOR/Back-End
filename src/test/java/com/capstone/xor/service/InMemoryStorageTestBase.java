@@ -190,6 +190,22 @@ abstract class InMemoryStorageTestBase {
         return text.getBytes(StandardCharsets.UTF_8);
     }
 
+    // 압축이 잘 안 되는 텍스트(줄마다 무작위 영숫자 80자). 같은 줄을 반복한 본문은 gzip 스냅샷이 아주 작아져
+    // 작은 수정도 스냅샷으로 저장되므로(누적 크기 규칙), DIFF를 기대하는 테스트는 이 본문을 쓴다
+    protected static String randomText(long seed, int lines) {
+        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        java.util.Random random = new java.util.Random(seed);
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < lines; i++) {
+            text.append("본문 ");
+            for (int j = 0; j < 80; j++) {
+                text.append(alphabet.charAt(random.nextInt(alphabet.length())));
+            }
+            text.append('\n');
+        }
+        return text.toString();
+    }
+
     // 일반 텍스트 파일의 스냅샷 객체(.full.gz)를 테스트에서 만들고 풀 때 쓴다
     protected static byte[] gzip(byte[] content) {
         try {
