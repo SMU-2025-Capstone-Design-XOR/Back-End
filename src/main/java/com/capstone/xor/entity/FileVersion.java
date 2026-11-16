@@ -9,7 +9,7 @@ import java.time.LocalDateTime;
 
 /**
  * 파일의 버전 1개 = 1행 (기존 VersionMetadata를 대체).
- * SNAPSHOT이면 s3Key는 원본 전체본, DIFF이면 번들(zip) 1개를 가리킨다.
+ * SNAPSHOT이면 s3Key는 원본 전체본(일반 텍스트 파일은 gzip한 .full.gz), DIFF이면 번들(zip) 1개를 가리킨다.
  */
 @Entity
 @Table(name = "file_versions",

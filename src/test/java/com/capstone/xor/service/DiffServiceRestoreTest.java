@@ -150,7 +150,8 @@ class DiffServiceRestoreTest extends InMemoryStorageTestBase {
     @Test
     void 스냅샷_내용이_바뀌었으면_해시_불일치로_실패한다() {
         uploadTextVersions("a.txt", 1);
-        s3.put(version(fileId(), 1).getS3Key(), "변조된 전체본".getBytes(StandardCharsets.UTF_8));
+        // 텍스트 스냅샷은 gzip으로 저장되므로, 풀리기는 하지만 내용이 다른 객체로 바꿔 놓는다
+        s3.put(version(fileId(), 1).getS3Key(), gzip("변조된 전체본".getBytes(StandardCharsets.UTF_8)));
 
         IllegalStateException e = assertThrows(IllegalStateException.class,
                 () -> diffService.restoreFileToVersion(fileId(), 1));

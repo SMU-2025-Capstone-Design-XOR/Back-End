@@ -95,9 +95,10 @@ class SnapshotRuleTest extends InMemoryStorageTestBase {
         for (int v = 1; v <= 12; v++) {
             FileVersion row = version(fileId(), v);
             if (row.getType() == VersionType.SNAPSHOT) {
-                assertEquals(BASE + "a.txt/versions/v" + v + ".full", row.getS3Key());
-                assertEquals(row.getOriginalSize(), row.getStoredSize());
-                assertArrayEquals(contents.get(v - 1), s3.get(row.getS3Key()));
+                // 일반 텍스트 파일의 스냅샷은 gzip으로 저장된다
+                assertEquals(BASE + "a.txt/versions/v" + v + ".full.gz", row.getS3Key());
+                assertEquals(s3.get(row.getS3Key()).length, row.getStoredSize());
+                assertArrayEquals(contents.get(v - 1), gunzip(s3.get(row.getS3Key())));
             } else {
                 assertEquals(BASE + "a.txt/versions/v" + v + ".diff.zip", row.getS3Key());
                 assertTrue(row.getStoredSize() < row.getOriginalSize());

@@ -37,13 +37,15 @@ class FileServiceUploadTest extends InMemoryStorageTestBase {
 
         FileVersion v1 = version(result.getFileId(), 1);
         assertEquals(VersionType.SNAPSHOT, v1.getType());
-        assertEquals(BASE + "docs/a.txt/versions/v1.full", v1.getS3Key());
-        assertEquals(v1.getOriginalSize(), v1.getStoredSize());
+        // 일반 텍스트 파일의 스냅샷은 gzip으로 저장된다 (자세한 경우는 SnapshotGzipTest)
+        assertEquals(BASE + "docs/a.txt/versions/v1.full.gz", v1.getS3Key());
+        assertEquals(s3.get(v1.getS3Key()).length, v1.getStoredSize());
+        assertTrue(v1.getStoredSize() < v1.getOriginalSize());
         assertEquals("기기1", v1.getDeviceName());
         assertNull(v1.getContentHash());
 
-        // 버전 객체와 latest가 모두 원본 그대로 저장된다
-        assertArrayEquals(LONG_TEXT.getBytes(StandardCharsets.UTF_8), s3.get(v1.getS3Key()));
+        // 버전 객체는 풀면 원본이고, latest는 원본 그대로 저장된다
+        assertArrayEquals(LONG_TEXT.getBytes(StandardCharsets.UTF_8), gunzip(s3.get(v1.getS3Key())));
         assertArrayEquals(LONG_TEXT.getBytes(StandardCharsets.UTF_8), s3.get(BASE + "docs/a.txt/latest/a.txt"));
         assertEquals(BASE + "docs/a.txt/latest/a.txt", files.get(0).getS3Key());
         assertEquals("dev-1", files.get(0).getLastDeviceId());
@@ -87,7 +89,7 @@ class FileServiceUploadTest extends InMemoryStorageTestBase {
         // 저장된 번들을 v1 전체본에 적용하면 v2가 나온다
         Path dir = Files.createTempDirectory("xor-test-verify-");
         workDirs.add(dir);
-        Path base = Files.write(dir.resolve("base"), s3.get(BASE + "a.txt/versions/v1.full"));
+        Path base = Files.write(dir.resolve("base"), gunzip(s3.get(BASE + "a.txt/versions/v1.full.gz")));
         Path bundle = Files.write(dir.resolve("bundle.zip"), s3.get(row.getS3Key()));
         Path out = dir.resolve("out");
         new VersionCodec().applyBundle(base, bundle, out);

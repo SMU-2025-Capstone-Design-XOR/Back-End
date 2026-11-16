@@ -205,8 +205,8 @@ public class FileService {
             }
 
             // OOXML이면 파트 단위 해시도 남긴다 (DIFF 버전의 복원 검증에 쓴다)
-            String contentHash = versionCodec.classify(newFile, fileName) == VersionCodec.ContentKind.OOXML
-                    ? versionCodec.contentHash(newFile) : null;
+            VersionCodec.ContentKind kind = versionCodec.classify(newFile, fileName);
+            String contentHash = kind == VersionCodec.ContentKind.OOXML ? versionCodec.contentHash(newFile) : null;
 
             // S3: 버전 객체 → latest 교체. DB 커밋은 맨 마지막이다.
             // 이 사이에 죽으면 latest가 DB보다 앞설 수 있는데, 다음 업로드가 latest의 해시를 확인해 SNAPSHOT으로 체인을 새로 시작한다.
@@ -223,10 +223,20 @@ public class FileService {
                 fileUtil.uploadToS3(latestKey, newFile, file.getContentType());
             } else {
                 type = VersionType.SNAPSHOT;
-                versionKey = versionsPrefix + ".full";
-                storedSize = size;
-                fileUtil.uploadToS3(versionKey, newFile, file.getContentType());
-                fileUtil.copyInS3(versionKey, latestKey);
+                // 일반 텍스트 파일의 스냅샷은 gzip으로 저장한다(작아질 때만).
+                // latest는 다운로드와 diff의 기준이라 압축하지 않는다
+                Path packed = versionCodec.gzipSnapshotIfSmaller(newFile, kind, workDir.resolve("snapshot.gz"));
+                if (packed != null) {
+                    versionKey = versionsPrefix + VersionCodec.SNAPSHOT_GZIP_SUFFIX;
+                    storedSize = Files.size(packed);
+                    fileUtil.uploadToS3(versionKey, packed, "application/gzip");
+                    fileUtil.uploadToS3(latestKey, newFile, file.getContentType());
+                } else {
+                    versionKey = versionsPrefix + ".full";
+                    storedSize = size;
+                    fileUtil.uploadToS3(versionKey, newFile, file.getContentType());
+                    fileUtil.copyInS3(versionKey, latestKey);
+                }
             }
             long processMillis = System.currentTimeMillis() - started;
 

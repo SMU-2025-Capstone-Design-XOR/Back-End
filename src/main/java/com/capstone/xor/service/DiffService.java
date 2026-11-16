@@ -61,7 +61,20 @@ public class DiffService {
         try {
             FileVersion snapshot = versions.get(start);
             Path current = workDir.resolve("v" + snapshot.getVersionNumber());
-            download(snapshot, current);
+            if (snapshot.getS3Key().endsWith(VersionCodec.SNAPSHOT_GZIP_SUFFIX)) {
+                // 일반 텍스트 파일의 스냅샷은 gzip으로 저장돼 있다. 풀어서 원본으로 만든다
+                Path packed = workDir.resolve("v" + snapshot.getVersionNumber() + ".gz");
+                download(snapshot, packed);
+                try {
+                    versionCodec.gunzipSnapshot(packed, current);
+                } catch (VersionCodec.CodecException e) {
+                    throw new IllegalStateException("버전 " + targetVersion + " 복원 실패 (v"
+                            + snapshot.getVersionNumber() + " 스냅샷): " + e.getMessage(), e);
+                }
+                Files.deleteIfExists(packed);
+            } else {
+                download(snapshot, current);
+            }
 
             // 스냅샷 이후의 DIFF 번들을 버전 순으로 적용
             for (int i = start + 1; i < versions.size(); i++) {

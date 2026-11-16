@@ -19,10 +19,13 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.zip.Deflater;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -55,6 +58,8 @@ public class VersionCodec {
     private static final int SPARSE_GAP = 16;
     public static final String MANIFEST_ENTRY = "manifest.json";
     public static final String CONTENT_TYPES_PART = "[Content_Types].xml";
+    /** gzip으로 저장한 스냅샷 객체의 키 접미사. 복원은 s3Key가 이것으로 끝나면 압축을 푼다 */
+    public static final String SNAPSHOT_GZIP_SUFFIX = ".full.gz";
 
     // 이 크기를 넘는 텍스트는 diff하지 않는다 (diff-match-patch의 시간·메모리 보호). 일반 파일이면 전체본, OOXML 파트면 FULL
     public static final long MAX_TEXT_BYTES = 32L * 1024 * 1024;
@@ -74,6 +79,39 @@ public class VersionCodec {
     public static class CodecException extends RuntimeException {
         public CodecException(String message) { super(message); }
         public CodecException(String message, Throwable cause) { super(message, cause); }
+    }
+
+    // ------------------------------------------------------------------
+    // 스냅샷 압축
+    // ------------------------------------------------------------------
+
+    /**
+     * 스냅샷 저장용 압축: 일반 텍스트 파일(TEXT)만 gzip으로 묶는다.
+     * 문서 파일(OOXML)은 이미 zip이고 바이너리는 줄어든다는 보장이 없어 대상이 아니다.
+     *
+     * @return 압축본 경로. 텍스트가 아니거나 압축해도 원본보다 작지 않으면 null(= 원본 그대로 저장)
+     */
+    public Path gzipSnapshotIfSmaller(Path file, ContentKind kind, Path out) throws IOException {
+        if (kind != ContentKind.TEXT) {
+            return null;
+        }
+        try (OutputStream os = new GZIPOutputStream(Files.newOutputStream(out))) {
+            Files.copy(file, os);
+        }
+        if (Files.size(out) >= Files.size(file)) {
+            Files.deleteIfExists(out);
+            return null;
+        }
+        return out;
+    }
+
+    /** gzip으로 저장한 스냅샷을 원본으로 푼다. 형식이 깨져 있으면 CodecException */
+    public void gunzipSnapshot(Path gz, Path out) {
+        try (InputStream is = new GZIPInputStream(Files.newInputStream(gz))) {
+            Files.copy(is, out, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            throw new CodecException("압축된 스냅샷을 풀 수 없습니다", e);
+        }
     }
 
     // ------------------------------------------------------------------

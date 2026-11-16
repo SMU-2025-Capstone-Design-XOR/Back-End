@@ -190,6 +190,27 @@ abstract class InMemoryStorageTestBase {
         return text.getBytes(StandardCharsets.UTF_8);
     }
 
+    // 일반 텍스트 파일의 스냅샷 객체(.full.gz)를 테스트에서 만들고 풀 때 쓴다
+    protected static byte[] gzip(byte[] content) {
+        try {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            try (java.util.zip.GZIPOutputStream out = new java.util.zip.GZIPOutputStream(bos)) {
+                out.write(content);
+            }
+            return bos.toByteArray();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    protected static byte[] gunzip(byte[] gz) {
+        try (java.util.zip.GZIPInputStream in = new java.util.zip.GZIPInputStream(new ByteArrayInputStream(gz))) {
+            return in.readAllBytes();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
     protected UploadResult upload(String dir, String name, String text, Integer baseVersion) {
         return upload(dir, name, text.getBytes(StandardCharsets.UTF_8), baseVersion);
     }
