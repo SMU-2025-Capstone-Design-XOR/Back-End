@@ -26,7 +26,8 @@ import java.util.stream.Stream;
  * 실행 (Back-End/ 에서. 서버가 떠 있으면 -PbuildDir로 빌드 폴더를 따로 쓴다):
  *   XOR_EXP_DATASET=<데이터셋 폴더> XOR_EXP_OUT=<결과 폴더> ./gradlew cleanTest test \
  *       --tests "com.capstone.xor.service.SnapshotIntervalExperiment" -PbuildDir=<임시 폴더>
- *   선택: XOR_EXP_ONLY=<계열 이름 앞부분>, XOR_EXP_REPS=<복원 반복 횟수, 기본 5>
+ *   선택: XOR_EXP_ONLY=<계열 이름 앞부분>, XOR_EXP_SKIP=<건너뛸 계열 이름, 쉼표로 구분>, XOR_EXP_REPS=<복원 반복 횟수, 기본 5>
+ *   (5MB 텍스트 계열은 번들 하나에 수 초가 걸려 K=끔에서 복원만 수십 분이 든다. 필요하면 XOR_EXP_SKIP=txt-5m-r01)
  *
  * 방법: DB와 S3를 메모리로 바꾼 실제 FileService·DiffService(InMemoryStorageTestBase)에 데이터셋의 버전 이력을
  * K ∈ {1, 3, 5, 10, 20, 끔(0)}마다 처음부터 다시 올리고, 총 저장량과 모든 버전의 복원 시간을 잰다(source=service).
@@ -63,7 +64,8 @@ class SnapshotIntervalExperiment extends InMemoryStorageTestBase {
         reps = Integer.parseInt(System.getenv().getOrDefault("XOR_EXP_REPS", "5"));
         Files.createDirectories(outDir);
 
-        List<Series> all = loadSeries(dataset, only);
+        List<String> skip = Arrays.asList(System.getenv().getOrDefault("XOR_EXP_SKIP", "").split(","));
+        List<Series> all = loadSeries(dataset, only).stream().filter(x -> !skip.contains(x.name())).toList();
         Path scratch = Files.createTempDirectory("xor-exp-");
         try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(outDir.resolve("k-tradeoff.csv"), StandardCharsets.UTF_8))) {
             out.print('﻿');
