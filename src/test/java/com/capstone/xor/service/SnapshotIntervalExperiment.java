@@ -219,7 +219,7 @@ class SnapshotIntervalExperiment extends InMemoryStorageTestBase {
                     || (k >= 1 && chainCount >= k - 1)   // 규칙 1: 주기
                     || bundles[i] == null;               // diff 대상이 아님
             long bundleSize = snapshot ? 0 : Files.size(bundles[i]);
-            if (!snapshot && rule2 && chainBytes + bundleSize >= sizes[i]) {
+            if (!snapshot && rule2 && chainBytes + bundleSize >= snapSizes[i]) {
                 snapshot = true;                          // 규칙 2: 누적 크기
             }
             if (snapshot) {
