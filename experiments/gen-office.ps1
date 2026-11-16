@@ -92,14 +92,19 @@ function Make-Xlsx($excel, $plan, $planDir) {
     $book = $excel.Workbooks.Add()
     $sheet = $book.Worksheets.Item(1)
     $header = 'id', 'name', 'dept', 'date', 'amount', 'score', 'memo'
-    for ($c = 0; $c -lt $header.Count; $c++) { $sheet.Cells.Item(1, $c + 1).Value2 = $header[$c] }
     for ($v = 1; $v -le $plan.versions; $v++) {
-        $rows = Read-Json (Join-Path $planDir (VName $v 'json'))
-        $cols = $rows[0].Count
-        $grid = New-Object 'object[,]' $rows.Count, $cols
-        for ($r = 0; $r -lt $rows.Count; $r++) { for ($c = 0; $c -lt $cols; $c++) { $grid[$r, $c] = $rows[$r][$c] } }
-        $sheet.Range($sheet.Cells.Item(2, 1), $sheet.Cells.Item($rows.Count + 1, $cols)).Value2 = $grid
-        $book.SaveAs((PathOf $dir (VName $v 'xlsx')), 51) # xlOpenXMLWorkbook
+        $rows = Get-Content -Raw -Encoding UTF8 (Join-Path $planDir (VName $v 'json')) | ConvertFrom-Json
+        $cols = $header.Count
+        # 머리글도 같은 2차원 배열에 넣어 한 번에 대입한다. 같은 스크립트에서 Value2에 문자열과 배열을 번갈아 대입하면
+        # PowerShell 5.1이 앞선 대입의 형식(문자열)으로 묶어 버려 배열 대입이 InvalidCastException으로 실패한다.
+        # 배열은 [object[,]]::new 로 만든다(New-Object로 만들면 PSObject로 감싸진다).
+        $grid = [object[,]]::new($rows.Count + 1, $cols)
+        for ($c = 0; $c -lt $cols; $c++) { $grid[0, $c] = $header[$c] }
+        for ($r = 0; $r -lt $rows.Count; $r++) { for ($c = 0; $c -lt $cols; $c++) { $grid[($r + 1), $c] = $rows[$r][$c] } }
+        $target = $sheet.Range('A1').Resize($rows.Count + 1, $cols)
+        $target.Value2 = $grid
+        $file = [string](PathOf $dir (VName $v 'xlsx'))
+        $book.SaveAs($file, 51) # xlOpenXMLWorkbook
     }
     $book.Close($false)
     Write-Meta $dir $name 'xlsx' 'xlsx' $plan.ratio $plan.versions "Excel(COM)로 저장. 2000행×7열, 버전마다 행의 $($plan.ratio)%에서 칸 일부를 바꿈"
