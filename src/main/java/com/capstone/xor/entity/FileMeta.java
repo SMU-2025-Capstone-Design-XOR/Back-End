@@ -56,6 +56,12 @@ public class FileMeta {
 
     private LocalDateTime deletedAt;
 
+    // 삭제된 파일이 자동으로 영구 삭제될 시각 (삭제할 때 정한다). 살아 있는 파일과 자동 영구 삭제를 끈 동안 지운 파일은 null
+    private LocalDateTime purgeDueAt;
+
+    // 영구 삭제한 시각. S3 객체와 버전 기록은 지워졌고, 다른 기기에 삭제를 알리기 위한 이 행만 남아 있다
+    private LocalDateTime purgedAt;
+
     // 이 파일이 마지막으로 바뀐 시점의 폴더 일련번호
     @Column(nullable = false)
     private long changeSeq = 0L;

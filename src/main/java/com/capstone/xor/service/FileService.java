@@ -34,6 +34,7 @@ import java.text.Normalizer;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Service
@@ -53,6 +54,13 @@ public class FileService {
     // 스냅샷 주기 K (docs/design.md 2.4). K버전마다 전체본을 저장한다. 0 이하면 주기 규칙을 끈다(실험용)
     @Value("${xor.snapshot.interval:5}")
     private int snapshotInterval;
+
+    // 삭제된 파일의 보관 기간(일). 지나면 TrashPurgeScheduler가 영구 삭제한다. 0 이하면 자동으로 지우지 않는다
+    @Value("${xor.trash.retention-days:30}")
+    private int trashRetentionDays;
+
+    // 파일 1개의 versions/ 바로 아래에 두는 객체 이름 (v3.full, v3.full.gz, v3.diff.zip)
+    private static final Pattern VERSION_OBJECT_NAME = Pattern.compile("v\\d+\\.(full|full\\.gz|diff\\.zip)");
 
     /**
      * 사용자가 폴더에 접근 권한이 있는지 검증하는 메서드
@@ -264,6 +272,8 @@ public class FileService {
             fileMeta.setMimeType(file.getContentType());
             fileMeta.setDeleted(false);
             fileMeta.setDeletedAt(null);
+            fileMeta.setPurgeDueAt(null);
+            fileMeta.setPurgedAt(null);
             fileMeta.setChangeSeq(folder.getChangeSeq());
             fileMeta.setLastDeviceId(deviceId);
             fileMeta.setLastModified(now);
@@ -480,7 +490,7 @@ public class FileService {
 
     /**
      * 파일 삭제 (docs/design.md 2.5 삭제): 행을 지우지 않고 삭제 표시(툼스톤)만 한다.
-     * S3 객체와 버전 기록은 그대로 남아 삭제된 파일의 옛 버전도 복원할 수 있고,
+     * S3 객체와 버전 기록은 영구 삭제(purgeFile, purgeExpiredFile) 전까지 그대로 남아 삭제된 파일의 옛 버전도 복원할 수 있고,
      * 같은 경로에 다시 업로드가 오면 uploadFile이 이 FileMeta를 되살려 버전 번호를 이어 간다.
      * 업로드와 같은 폴더 행 잠금 아래에서 changeSeq를 올려, 다른 기기의 변경 목록에 삭제가 한 건으로 전달된다.
      *
@@ -492,15 +502,7 @@ public class FileService {
     @Transactional
     public long deleteFile(Long userId, Long folderId, Long fileId, Integer baseVersion, String deviceId) {
         SyncFolder folder = lockFolder(userId, folderId);
-
-        FileMeta fileMeta = fileMetaRepository.findById(fileId)
-                .orElseThrow(() -> new ResourceNotFoundException("파일을 찾을 수 없습니다: " + fileId));
-        if (!fileMeta.getUser().getId().equals(userId)) {
-            throw new AccessDeniedException("이 파일에 대한 접근 권한이 없습니다.");
-        }
-        if (!fileMeta.getSyncFolder().getId().equals(folderId)) {
-            throw new AccessDeniedException("잘못된 폴더 접근입니다.");
-        }
+        FileMeta fileMeta = findOwnedFile(userId, folderId, fileId);
 
         // 이미 삭제된 파일은 아무것도 바꾸지 않는다 (재시도해도 결과가 같다)
         if (fileMeta.isDeleted()) {
@@ -518,6 +520,7 @@ public class FileService {
 
         fileMeta.setDeleted(true);
         fileMeta.setDeletedAt(now);
+        fileMeta.setPurgeDueAt(trashRetentionDays > 0 ? now.plusDays(trashRetentionDays) : null);
         fileMeta.setChangeSeq(folder.getChangeSeq());
         fileMeta.setLastDeviceId(deviceId);
         fileMeta.setLastModified(now);
@@ -526,6 +529,102 @@ public class FileService {
         System.out.printf("[삭제] %s v%d 삭제 표시 (changeSeq %d)%n",
                 fileMeta.getRelativePath(), fileMeta.getCurrentVersion(), folder.getChangeSeq());
         return folder.getChangeSeq();
+    }
+
+    // fileId → FileMeta. 그 사용자·폴더의 파일이 아니면 403
+    private FileMeta findOwnedFile(Long userId, Long folderId, Long fileId) {
+        FileMeta fileMeta = fileMetaRepository.findById(fileId)
+                .orElseThrow(() -> new ResourceNotFoundException("파일을 찾을 수 없습니다: " + fileId));
+        if (!fileMeta.getUser().getId().equals(userId)) {
+            throw new AccessDeniedException("이 파일에 대한 접근 권한이 없습니다.");
+        }
+        if (!fileMeta.getSyncFolder().getId().equals(folderId)) {
+            throw new AccessDeniedException("잘못된 폴더 접근입니다.");
+        }
+        return fileMeta;
+    }
+
+    /**
+     * 삭제된 파일을 사용자가 영구 삭제한다 (docs/design.md 2.5 영구 삭제). 이미 영구 삭제된 파일이면 아무것도 하지 않는다.
+     *
+     * @param baseVersion 화면에서 본 버전 (생략하면 검사하지 않음). 그 사이 되살아났거나 버전이 달라졌으면 409로 거부한다
+     */
+    @Transactional
+    public void purgeFile(Long userId, Long folderId, Long fileId, Integer baseVersion) {
+        lockFolder(userId, folderId);
+        FileMeta fileMeta = findOwnedFile(userId, folderId, fileId);
+
+        if (!fileMeta.isDeleted()) {
+            throw new ConflictException("삭제된 파일만 영구 삭제할 수 있습니다: " + fileMeta.getRelativePath(),
+                    new FileChange(fileMeta));
+        }
+        if (fileMeta.getPurgedAt() != null) {
+            return;
+        }
+        if (baseVersion != null && baseVersion != fileMeta.getCurrentVersion()) {
+            throw new ConflictException("서버의 현재 버전(v" + fileMeta.getCurrentVersion() + ")이 baseVersion(v"
+                    + baseVersion + ")과 달라 영구 삭제하지 않았습니다: " + fileMeta.getRelativePath(), new FileChange(fileMeta));
+        }
+        purge(fileMeta);
+    }
+
+    /**
+     * 보관 기한이 지난 파일을 영구 삭제한다 (TrashPurgeScheduler가 부른다).
+     * 대상을 고른 뒤 잠금을 잡기까지 되살아났거나 다시 삭제됐을 수 있으므로 조건을 다시 확인한다.
+     *
+     * @return 영구 삭제했으면 true
+     */
+    @Transactional
+    public boolean purgeExpiredFile(Long userId, Long folderId, Long fileId, LocalDateTime now) {
+        lockFolder(userId, folderId);
+        FileMeta fileMeta = findOwnedFile(userId, folderId, fileId);
+        if (!fileMeta.isDeleted() || fileMeta.getPurgedAt() != null
+                || fileMeta.getPurgeDueAt() == null || fileMeta.getPurgeDueAt().isAfter(now)) {
+            return false;
+        }
+        purge(fileMeta);
+        return true;
+    }
+
+    /**
+     * S3 객체와 버전 기록을 지우고 영구 삭제로 표시한다. 폴더 행 잠금 안에서 부른다
+     * (잠금이 없으면 같은 경로에 막 다시 올라온 latest를 지울 수 있다).
+     *
+     * FileMeta 행은 남긴다. 오래 꺼져 있던 기기도 변경 목록에서 삭제를 받아야 하고,
+     * 같은 경로에 다시 올라오면 버전 번호를 이어 가야 하기 때문이다.
+     * 파일 동기화에서 보는 상태(삭제됨)는 그대로이므로 changeSeq는 올리지 않는다.
+     *
+     * S3를 먼저 지우고 DB를 나중에 커밋한다. 중간에 실패하면 버전 기록이 남아 있어 다시 시도할 수 있다.
+     */
+    private void purge(FileMeta fileMeta) {
+        Set<String> keys = new LinkedHashSet<>();
+        for (FileVersion version : fileVersionRepository.findByFileMeta_IdOrderByVersionNumberAsc(fileMeta.getId())) {
+            keys.add(version.getS3Key());
+        }
+        // 업로드가 S3 쓰기와 DB 커밋 사이에 실패해 기록 없이 남은 버전 객체도 지운다
+        keys.addAll(findVersionObjectKeys(fileMeta));
+        keys.add(fileMeta.getS3Key());
+        keys.forEach(fileUtil::deleteFromS3);
+
+        fileVersionRepository.deleteAllByFileMetaId(fileMeta.getId());
+        fileMeta.setPurgeDueAt(null);
+        fileMeta.setPurgedAt(LocalDateTime.now());
+        fileMetaRepository.save(fileMeta);
+
+        System.out.printf("[영구 삭제] %s (S3 객체 %d개)%n", fileMeta.getRelativePath(), keys.size());
+    }
+
+    /**
+     * 이 파일의 버전 객체 키를 S3에서 찾는다.
+     * 파일 "docs"를 지우고 같은 이름의 폴더를 만들면 docs/versions/a.txt/latest/a.txt 같은 다른 파일의 객체가
+     * 같은 접두사 아래에 있을 수 있다. 그래서 접두사로 지우지 않고, versions/ 바로 아래의 버전 객체 이름만 고른다.
+     */
+    private List<String> findVersionObjectKeys(FileMeta fileMeta) {
+        String prefix = baseKey(fileMeta.getUser().getId(), fileMeta.getSyncFolder().getId(), fileMeta.getRelativePath())
+                + "/versions/";
+        return listS3Keys(prefix).stream()
+                .filter(key -> VERSION_OBJECT_NAME.matcher(key.substring(prefix.length())).matches())
+                .toList();
     }
 
     /**
@@ -620,6 +719,14 @@ public class FileService {
     }
 
     public void deleteAllS3ObjectsWithPrefix(String prefix) {
+        for (String key : listS3Keys(prefix)) {
+            amazonS3.deleteObject(bucketName, key);
+            System.out.printf("[S3] 삭제: %s%n", key);
+        }
+    }
+
+    private List<String> listS3Keys(String prefix) {
+        List<String> keys = new ArrayList<>();
         ListObjectsV2Request req = new ListObjectsV2Request()
                 .withBucketName(bucketName)
                 .withPrefix(prefix);
@@ -627,11 +734,11 @@ public class FileService {
         do {
             result = amazonS3.listObjectsV2(req);
             for (S3ObjectSummary obj : result.getObjectSummaries()) {
-                amazonS3.deleteObject(bucketName, obj.getKey());
-                System.out.printf("[S3] 삭제: %s%n", obj.getKey());
+                keys.add(obj.getKey());
             }
             req.setContinuationToken(result.getNextContinuationToken());
         } while (result.isTruncated());
+        return keys;
     }
 
 }

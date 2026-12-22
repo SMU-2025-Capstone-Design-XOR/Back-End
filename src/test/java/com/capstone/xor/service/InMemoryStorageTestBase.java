@@ -2,8 +2,11 @@ package com.capstone.xor.service;
 
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.model.AmazonS3Exception;
+import com.amazonaws.services.s3.model.ListObjectsV2Request;
+import com.amazonaws.services.s3.model.ListObjectsV2Result;
 import com.amazonaws.services.s3.model.ObjectMetadata;
 import com.amazonaws.services.s3.model.S3Object;
+import com.amazonaws.services.s3.model.S3ObjectSummary;
 import com.capstone.xor.dto.UploadResult;
 import com.capstone.xor.entity.FileMeta;
 import com.capstone.xor.entity.FileVersion;
@@ -78,6 +81,7 @@ abstract class InMemoryStorageTestBase {
         fileService = new FileService(amazonS3, syncFolderRepository, fileMetaRepository, userRepository,
                 fileVersionRepository, fileUtil, codec);
         setSnapshotInterval(5); // 설정 파일의 기본값과 같은 K
+        ReflectionTestUtils.setField(fileService, "trashRetentionDays", 30); // 설정 파일의 기본값과 같은 보관 기간
         diffService = new DiffService(fileVersionRepository, fileUtil, codec);
 
         User user = new User();
@@ -137,6 +141,22 @@ abstract class InMemoryStorageTestBase {
                 versionsOf(inv.getArgument(0), Integer.MAX_VALUE));
         when(fileVersionRepository.findByFileMeta_IdAndVersionNumberLessThanEqualOrderByVersionNumberAsc(anyLong(), anyInt()))
                 .thenAnswer(inv -> versionsOf(inv.getArgument(0), inv.getArgument(1)));
+
+        doAnswer(inv -> versions.removeIf(v -> v.getFileMeta().getId().equals(inv.getArgument(0))))
+                .when(fileVersionRepository).deleteAllByFileMetaId(anyLong());
+
+        // 접두사로 S3 키 찾기 (영구 삭제)
+        when(amazonS3.listObjectsV2(any(ListObjectsV2Request.class))).thenAnswer(inv -> {
+            String prefix = inv.<ListObjectsV2Request>getArgument(0).getPrefix();
+            ListObjectsV2Result result = new ListObjectsV2Result();
+            s3.keySet().stream().filter(key -> key.startsWith(prefix)).sorted().forEach(key -> {
+                S3ObjectSummary summary = new S3ObjectSummary();
+                summary.setKey(key);
+                result.getObjectSummaries().add(summary);
+            });
+            return result;
+        });
+        doAnswer(inv -> s3.remove((String) inv.getArgument(0))).when(fileUtil).deleteFromS3(anyString());
 
         when(fileUtil.createWorkDir()).thenAnswer(inv -> {
             Path dir = Files.createTempDirectory("xor-test-");

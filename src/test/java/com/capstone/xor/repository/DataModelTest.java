@@ -12,6 +12,7 @@ import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.autoconfigure.orm.jpa.TestEntityManager;
 import org.springframework.dao.DataIntegrityViolationException;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -172,6 +173,66 @@ class DataModelTest {
                 fileMetaRepository.searchByRelativePath(user.getId(), ".txt")
                         .stream().map(FileMeta::getRelativePath).toList());
         assertTrue(fileMetaRepository.searchByRelativePath(user.getId(), "sub").isEmpty());
+    }
+
+    private FileMeta deletedFile(String path, LocalDateTime purgeDueAt, LocalDateTime purgedAt) {
+        FileMeta file = newFile(folder, path);
+        file.setDeleted(true);
+        file.setPurgeDueAt(purgeDueAt);
+        file.setPurgedAt(purgedAt);
+        return file;
+    }
+
+    @Test
+    void 영구_삭제_대상은_기한이_지난_삭제_파일뿐이고_이른_순이다() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 22, 12, 0);
+        FileMeta late = deletedFile("late.txt", now.minusHours(1), null);
+        FileMeta early = deletedFile("early.txt", now.minusDays(3), null);
+        FileMeta live = newFile(folder, "live.txt");
+        fileMetaRepository.saveAllAndFlush(List.of(late, early, live,
+                deletedFile("notyet.txt", now.plusDays(1), null),
+                deletedFile("nodue.txt", null, null),
+                deletedFile("purged.txt", null, now.minusDays(1))));
+
+        List<FileMetaRepository.PurgeTarget> targets = fileMetaRepository.findPurgeTargets(now);
+
+        assertEquals(List.of(early.getId(), late.getId()),
+                targets.stream().map(FileMetaRepository.PurgeTarget::getFileId).toList());
+        assertEquals(folder.getId(), targets.get(0).getFolderId());
+        assertEquals(user.getId(), targets.get(0).getUserId());
+    }
+
+    @Test
+    void 기한_지정은_기한_없이_삭제된_파일에만_한다() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 22, 12, 0);
+        FileMeta noDue = deletedFile("nodue.txt", null, null);
+        FileMeta hasDue = deletedFile("hasdue.txt", now.plusDays(1), null);
+        FileMeta purged = deletedFile("purged.txt", null, now.minusDays(1));
+        FileMeta live = newFile(folder, "live.txt");
+        fileMetaRepository.saveAllAndFlush(List.of(noDue, hasDue, purged, live));
+
+        assertEquals(1, fileMetaRepository.assignMissingPurgeDueAt(now.plusDays(30)));
+        em.clear();
+
+        assertEquals(now.plusDays(30), fileMetaRepository.findById(noDue.getId()).orElseThrow().getPurgeDueAt());
+        assertEquals(now.plusDays(1), fileMetaRepository.findById(hasDue.getId()).orElseThrow().getPurgeDueAt());
+        assertNull(fileMetaRepository.findById(purged.getId()).orElseThrow().getPurgeDueAt());
+        assertNull(fileMetaRepository.findById(live.getId()).orElseThrow().getPurgeDueAt());
+    }
+
+    @Test
+    void 버전_기록_삭제는_그_파일의_것만_지운다() {
+        FileMeta a = fileMetaRepository.saveAndFlush(newFile(folder, "a.txt"));
+        FileMeta b = fileMetaRepository.saveAndFlush(newFile(folder, "b.txt"));
+        fileVersionRepository.saveAllAndFlush(List.of(newVersion(a, 1, VersionType.SNAPSHOT),
+                newVersion(a, 2, VersionType.DIFF), newVersion(b, 1, VersionType.SNAPSHOT)));
+
+        fileVersionRepository.deleteAllByFileMetaId(a.getId());
+        em.clear();
+
+        assertTrue(fileVersionRepository.findByFileMeta_IdOrderByVersionNumberAsc(a.getId()).isEmpty());
+        assertEquals(1, fileVersionRepository.findByFileMeta_IdOrderByVersionNumberAsc(b.getId()).size());
+        assertTrue(fileMetaRepository.findById(a.getId()).isPresent());
     }
 
     @Test
