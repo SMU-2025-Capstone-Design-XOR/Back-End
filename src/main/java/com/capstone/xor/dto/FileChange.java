@@ -14,6 +14,8 @@ public class FileChange {
     private final String hash;
     private final Long size;
     private final boolean deleted;
+    private final boolean purged;             // 영구 삭제됨: 버전 기록이 없어 되살릴 수 없다
+    private final LocalDateTime purgeDueAt;   // 자동 영구 삭제 예정 시각 (예정이 없으면 null)
     private final LocalDateTime lastModified;
     private final String deviceId;
     private final long changeSeq;
@@ -25,6 +27,8 @@ public class FileChange {
         this.hash = fileMeta.getHash();
         this.size = fileMeta.getSize();
         this.deleted = fileMeta.isDeleted();
+        this.purged = fileMeta.getPurgedAt() != null;
+        this.purgeDueAt = fileMeta.getPurgeDueAt();
         this.lastModified = fileMeta.getLastModified();
         this.deviceId = fileMeta.getLastDeviceId();
         this.changeSeq = fileMeta.getChangeSeq();

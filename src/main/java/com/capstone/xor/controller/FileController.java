@@ -205,4 +205,30 @@ public class FileController {
 
         return ResponseEntity.ok(response);
     }
+
+    /**
+     * 삭제된 파일의 영구 삭제: S3 객체와 버전 기록을 모두 지운다. 되돌릴 수 없다.
+     *
+     * @param baseVersion 화면에서 본 버전 (선택). 서버 현재 버전과 다르거나 삭제된 파일이 아니면 409 { current }
+     * @return { message }. 이미 영구 삭제된 파일이면 아무것도 바꾸지 않는다
+     */
+    @DeleteMapping("/users/{userId}/sync-folders/{folderId}/files/{fileId}/purge")
+    public ResponseEntity<Map<String, Object>> purgeFile(
+            @PathVariable Long userId,
+            @PathVariable Long folderId,
+            @PathVariable Long fileId,
+            @RequestParam(value = "baseVersion", required = false) Integer baseVersion,
+            Authentication authentication) {
+
+        Long authenticatedUserId = (Long) authentication.getDetails();
+        if (!userId.equals(authenticatedUserId)) {
+            throw new AccessDeniedException("접근 권한이 없습니다.");
+        }
+        if (baseVersion != null && baseVersion < 0) {
+            throw new IllegalArgumentException("baseVersion은 0 이상이어야 합니다.");
+        }
+
+        fileService.purgeFile(userId, folderId, fileId, baseVersion);
+        return ResponseEntity.ok(Map.of("message", "파일이 영구 삭제되었습니다."));
+    }
 }

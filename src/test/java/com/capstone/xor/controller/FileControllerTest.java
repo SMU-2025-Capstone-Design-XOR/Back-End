@@ -178,4 +178,30 @@ class FileControllerTest {
         verify(fileService, never()).downloadLatest(anyLong(), anyLong(), anyString());
         verify(fileService, never()).getFileMetadata(anyLong(), anyLong(), anyString());
     }
+
+    @Test
+    void 영구_삭제는_본_버전을_넘기고_소유자만_할_수_있다() throws Exception {
+        mockMvc.perform(delete("/users/1/sync-folders/10/files/7/purge").param("baseVersion", "3")
+                        .with(authentication(authOf(1L))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message").exists());
+        verify(fileService).purgeFile(1L, 10L, 7L, 3);
+
+        mockMvc.perform(delete("/users/1/sync-folders/10/files/8/purge").with(authentication(authOf(2L))))
+                .andExpect(status().isForbidden());
+        verify(fileService, never()).purgeFile(anyLong(), anyLong(), org.mockito.ArgumentMatchers.eq(8L), any());
+    }
+
+    @Test
+    void 되살아난_파일의_영구_삭제는_409와_현재_상태를_돌려준다() throws Exception {
+        org.mockito.Mockito.doThrow(new ConflictException("삭제된 파일만 영구 삭제할 수 있습니다", change("a.txt", 4, false, 9)))
+                .when(fileService).purgeFile(1L, 10L, 7L, 3);
+
+        mockMvc.perform(delete("/users/1/sync-folders/10/files/7/purge").param("baseVersion", "3")
+                        .with(authentication(authOf(1L))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.current.version").value(4))
+                .andExpect(jsonPath("$.current.deleted").value(false))
+                .andExpect(jsonPath("$.current.purged").value(false));
+    }
 }
