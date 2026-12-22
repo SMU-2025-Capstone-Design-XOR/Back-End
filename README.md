@@ -25,7 +25,8 @@
 | 버전 복원 | 가장 가까운 스냅샷에서 DIFF 번들을 차례로 적용해 원하는 버전을 다시 만듭니다. |
 | 다기기 동기화 | 폴더 단위 일련번호(`changeSeq`) 커서로 다른 기기에서 생긴 변경만 가져갑니다. |
 | 충돌 감지 | 업로드·삭제 시 `baseVersion`을 서버 현재 버전과 비교해, 다르면 `409 Conflict`와 서버 쪽 최신 상태를 돌려줍니다. |
-| 툼스톤 삭제 | 삭제해도 행·버전 기록·S3 객체를 남겨, 삭제된 파일의 옛 버전도 복원할 수 있습니다. |
+| 툼스톤 삭제 | 삭제해도 행·버전 기록·S3 객체를 남겨, 영구 삭제하기 전까지 삭제된 파일의 옛 버전도 복원할 수 있습니다. |
+| 영구 삭제 | 삭제한 지 30일이 지나면 S3 객체와 버전 기록을 자동으로 지웁니다. 사용자가 그 전에 직접 영구 삭제할 수도 있습니다. |
 
 ## 기술 스택
 
@@ -226,6 +227,7 @@ sequenceDiagram
 | `GET` | `/users/{userId}/sync-folders/{folderId}/files/meta?path=` | 파일 메타데이터 |
 | `GET` | `/users/{userId}/sync-folders/{folderId}/files/download?path=` | 최신본 다운로드 |
 | `DELETE` | `/users/{userId}/sync-folders/{folderId}/files/{fileId}?baseVersion=` | 파일 삭제 (툼스톤) |
+| `DELETE` | `/users/{userId}/sync-folders/{folderId}/files/{fileId}/purge?baseVersion=` | 삭제된 파일의 영구 삭제 (삭제된 파일이 아니면 409) |
 | `GET` | `/users/{userId}/files/search?keyword=` | 상대 경로(파일명 포함) 검색 |
 | `GET` | `/users/{userId}/sync-folders/{folderId}/files/{fileId}/versions` | 버전 목록 |
 | `PUT` | `/users/{userId}/sync-folders/{folderId}/files/{fileId}/versions/{version}/note` | 버전 메모 수정 (500자 이하, 빈 값이면 삭제) |
@@ -257,7 +259,8 @@ com.capstone.xor
 ├── security
 │   └── JWT 생성·검증, 인증 필터, 인증 프로바이더
 ├── service
-│   ├── FileService       업로드, 변경 목록, 다운로드, 툼스톤 삭제
+│   ├── FileService       업로드, 변경 목록, 다운로드, 툼스톤 삭제, 영구 삭제
+│   ├── TrashPurgeScheduler  보관 기한이 지난 삭제 파일의 자동 영구 삭제
 │   ├── DiffService       스냅샷 + DIFF 체인으로 버전 복원
 │   ├── VersionCodec      파일 유형 판정, 번들 생성·적용, 해시
 │   ├── SyncFolderService 싱크 폴더 관리
@@ -318,6 +321,8 @@ erDiagram
         int current_version
         boolean deleted
         datetime deleted_at
+        datetime purge_due_at "자동 영구 삭제 예정"
+        datetime purged_at "영구 삭제한 시각"
         bigint change_seq
         varchar last_device_id
         datetime last_modified
@@ -345,6 +350,7 @@ erDiagram
 - `SyncFolder.changeSeq`는 폴더 안에서 업로드·삭제가 일어날 때마다 1씩 증가하는 일련번호로, 동기화 커서의 기준입니다.
 - `FileMeta`는 `(sync_folder_id, relative_path)`로 유일하며, 최신본의 S3 키·해시·현재 버전을 가집니다. MySQL 기본 콜레이션이 대소문자를 구분하지 않으므로 `A.txt`와 `a.txt`는 같은 파일입니다.
 - `FileMeta.deleted`·`deletedAt`은 툼스톤 표시로, 삭제 후에도 버전 기록이 남고 같은 경로로 다시 올리면 버전 번호를 이어 갑니다.
+- `FileMeta.purgedAt`은 영구 삭제한 시각입니다. S3 객체와 `FileVersion` 행은 지우지만 `FileMeta` 행은 남겨, 오래 꺼져 있던 기기도 변경 목록에서 삭제를 받습니다.
 - `FileVersion`은 버전 1개당 1행이며, `(file_id, version_number)`로 유일합니다.
 - `FileVersion.storedSize`·`processMillis`는 실제 저장 크기와 처리 시간을 남겨 스냅샷 규칙 판단과 성능 실험에 사용합니다.
 - `FileVersion.conflictWith`·`note`는 충돌을 거쳐 저장된 버전과 사용자가 남긴 버전 메모를 기록합니다.
@@ -383,6 +389,7 @@ Windows PowerShell에서는 `$env:XOR_S3_BUCKET="<개발용 버킷>"`처럼 설�
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | S3 접근 키 (모든 프로필에서 필수) | - |
 | `XOR_S3_BUCKET` | S3 버킷 이름 | 기본 프로필만 `xor-server-s3-bucket` |
 | `XOR_DDL_AUTO` | Hibernate DDL 모드. `create`로 한 번 띄우면 테이블을 모두 새로 만듭니다(S3 객체는 남음). | `update` |
+| `XOR_TRASH_RETENTION_DAYS` | 삭제된 파일의 보관 기간(일). 지나면 자동으로 영구 삭제합니다. 0 이하면 자동으로 지우지 않습니다. | `30` |
 
 ### 테스트
 
